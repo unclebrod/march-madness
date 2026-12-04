@@ -1,4 +1,4 @@
-"""Base class for numpyro models."""
+"""NumPyro fitting, posterior prediction, and artifact persistence."""
 
 import json
 from abc import ABC, abstractmethod
@@ -24,17 +24,40 @@ type GuideFactory = Callable[[ModelCallable], AutoGuide]
 
 @dataclass(frozen=True)
 class SviFit:
+    """Store a fitted variational approximation.
+
+    Attributes
+    ----------
+    guide : AutoGuide
+        Fitted guide used to generate posterior draws.
+    params : dict[str, Any]
+        Optimized model and guide parameters.
+    losses : Array
+        Optimization losses; negative ELBO estimates with the default loss.
+    model_kwargs : dict[str, Any]
+        Fixed model and guide arguments used during fitting.
+    """
+
     guide: AutoGuide
     params: dict[str, Any]
     losses: Array
     model_kwargs: dict[str, Any]
 
-    # Useful for resuming optimization. Not needed just to draw samples.
-    state: Any
-
 
 @dataclass(frozen=True)
 class McmcFit:
+    """Store chain-aware draws and sampler diagnostics.
+
+    Attributes
+    ----------
+    samples_by_chain : dict[str, Array]
+        Collected values with leading dimensions ``(chain, draw, ...)``.
+    extra_fields : dict[str, Array]
+        Sampler diagnostics grouped by chain.
+    model_kwargs : dict[str, Any]
+        Fixed model arguments used during fitting.
+    """
+
     # Arrays have leading dimensions (chain, draw, ...).
     samples_by_chain: Samples
     extra_fields: dict[str, Array]
@@ -43,21 +66,47 @@ class McmcFit:
 
 @dataclass
 class PosteriorArtifact:
+    """Store prediction inputs independently of the inference engine.
+
+    Parameters
+    ----------
+    model_name : str
+        Identifier of the model that produced the artifact.
+    samples : dict[str, Array]
+        Posterior draws with one leading draw dimension.
+    model_config : dict[str, Any], optional
+        JSON-compatible constructor settings for model reconstruction.
+    model_kwargs : dict[str, Any], optional
+        JSON-compatible fixed model arguments used for prediction.
+    model_params : dict[str, Array], optional
+        Learned parameter values. SVI exports may include guide-only values.
+    inference_method : {"mcmc", "svi"} or None, optional
+        Method used to obtain the posterior draws.
+    """
+
     model_name: str
     samples: dict[str, Array]
-
-    # Constructor settings needed to reconstruct the model instance.
     model_config: dict[str, Any] = field(default_factory=dict)
-
-    # Fixed arguments supplied to the probabilistic model.
     model_kwargs: dict[str, Any] = field(default_factory=dict)
-
-    # Only learned param sites used by the model—not guide-only parameters.
     model_params: dict[str, Array] = field(default_factory=dict)
-
     inference_method: Inference | None = None
 
     def save(self, directory: str | Path) -> None:
+        """Write metadata and compressed arrays to a directory.
+
+        Parameters
+        ----------
+        directory : str or Path
+            Destination for ``metadata.json`` and ``posterior.npz``.
+            Missing directories are created; existing artifact files are overwritten.
+
+        Raises
+        ------
+        TypeError
+            If an array has object dtype or configuration is not JSON-compatible.
+        ValueError
+            If configuration contains nonfinite floating-point values.
+        """
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -105,6 +154,23 @@ class PosteriorArtifact:
 
     @classmethod
     def load(cls, directory: str | Path) -> Self:
+        """Read a posterior artifact from disk.
+
+        Parameters
+        ----------
+        directory : str or Path
+            Directory containing ``metadata.json`` and ``posterior.npz``.
+
+        Returns
+        -------
+        Self
+            Artifact with arrays restored as JAX arrays.
+
+        Notes
+        -----
+        Arrays are loaded without pickle. The active JAX precision configuration
+        must support the saved dtypes to preserve their precision.
+        """
         directory = Path(directory)
         metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
 
@@ -127,7 +193,22 @@ class PosteriorArtifact:
 
 
 class NumpyroModel(ABC):
-    """Base class for numpyro probabilistic models."""
+    """Fit NumPyro models and retain a shared prediction artifact.
+
+    Attributes
+    ----------
+    name : str
+        Model identifier defined by each subclass.
+    fit_result : SviFit or McmcFit or None
+        Latest training output; absent after prediction-only loading.
+    posterior : PosteriorArtifact or None
+        Prediction-ready draws and configuration created by fitting or loading.
+
+    Notes
+    -----
+    Subclasses implement ``model`` and may override inference factories.
+    Fitting prepares posterior draws; prediction and saving reuse those draws.
+    """
 
     name: ClassVar[str]
 
@@ -138,15 +219,49 @@ class NumpyroModel(ABC):
         self.posterior: PosteriorArtifact | None = None
 
     @abstractmethod
-    def model(self, data: Any, **kwargs) -> None: ...
+    def model(self, data: Any, **kwargs) -> None:
+        """Define latent variables, observations, and deterministic outputs.
+
+        Parameters
+        ----------
+        data : Any
+            Prepared model inputs. Leave outcomes unobserved when generating
+            new outcomes during prediction.
+        **kwargs : Any
+            Additional model-specific arguments.
+
+        Notes
+        -----
+        Subclasses define sites using NumPyro primitives; no return is required.
+        """
+        ...
 
     def make_guide(self) -> AutoGuide:
+        """Create the default mean-field normal autoguide.
+
+        Returns
+        -------
+        AutoGuide
+            Fresh guide bound to this model and its initialization strategy.
+        """
         return AutoNormal(
             self.model,
             init_loc_fn=self.make_init_strategy(),
         )
 
     def make_optimizer(self, *, num_steps: int) -> optax.GradientTransformation:
+        """Create Adam with a linear one-cycle learning-rate schedule.
+
+        Parameters
+        ----------
+        num_steps : int
+            Number of optimization steps used to configure the schedule.
+
+        Returns
+        -------
+        optax.GradientTransformation
+            Optimizer with a peak learning rate of 0.05.
+        """
         schedule = optax.linear_onecycle_schedule(
             peak_value=0.05,
             transition_steps=num_steps,
@@ -154,12 +269,39 @@ class NumpyroModel(ABC):
         return optax.adam(schedule)
 
     def make_loss(self) -> ELBO:
+        """Create the default variational objective.
+
+        Returns
+        -------
+        ELBO
+            Trace-based negative ELBO loss.
+        """
         return Trace_ELBO()
 
     def make_init_strategy(self) -> Callable[..., Any]:
+        """Create the default latent-site initialization strategy.
+
+        Returns
+        -------
+        Callable
+            Strategy using the median of 100 prior samples per site.
+        """
         return initialization.init_to_median(num_samples=100)
 
     def make_kernel(self, **kwargs) -> NUTS:
+        """Create the default NUTS transition kernel.
+
+        Parameters
+        ----------
+        **kwargs : Any
+            Additional NUTS options, excluding ``init_strategy``, which is
+            supplied by ``make_init_strategy``.
+
+        Returns
+        -------
+        NUTS
+            Kernel bound to this model.
+        """
         return NUTS(
             self.model,
             init_strategy=self.make_init_strategy(),
@@ -173,7 +315,7 @@ class NumpyroModel(ABC):
         rng_key: Array,
         num_warmup: int = 1_000,
         num_chains: int = 4,
-        num_samples: int = 1_000,
+        num_samples: int = 2_000,
         chain_method: ChainMethod = "sequential",
         progress_bar: bool = True,
         print_summary: bool = True,
@@ -181,7 +323,48 @@ class NumpyroModel(ABC):
         kernel_kwargs: Mapping[str, Any] | None = None,
         extra_fields: tuple[str, ...] = ("diverging"),
     ) -> McmcFit:
-        """Fit the model using Markov Chain Monte Carlo (MCMC)."""
+        """Run MCMC and prepare posterior draws for prediction.
+
+        Parameters
+        ----------
+        data : Any
+            Prepared training inputs.
+        rng_key : Array
+            JAX random key for the inference run.
+        num_warmup : int, default 1000
+            Positive number of adaptation steps per chain.
+        num_chains : int, default 4
+            Number of chains.
+        num_samples : int, default 2000
+            Posterior draws collected per chain.
+        chain_method : {"parallel", "sequential", "vectorized"}, default "sequential"
+            Chain execution strategy.
+        progress_bar : bool, default True
+            Whether to display sampling progress.
+        print_summary : bool, default True
+            Whether to print the sampler summary after fitting.
+        model_kwargs : Mapping[str, Any] or None, optional
+            Fixed model arguments, retained for prediction and serialization.
+        kernel_kwargs : Mapping[str, Any] or None, optional
+            Options forwarded to ``make_kernel``.
+        extra_fields : tuple[str, ...], default ("diverging",)
+            Sampler state fields to collect alongside posterior draws.
+
+        Returns
+        -------
+        McmcFit
+            Chain-aware draws, sampler diagnostics, and model arguments.
+
+        Raises
+        ------
+        ValueError
+            If warmup steps, samples, or chains are not positive.
+
+        Notes
+        -----
+        Replaces fitted state after the run and artifact construction succeed.
+        Prediction draws combine the chain and draw axes.
+        """
         if num_warmup <= 0:
             raise ValueError("`num_warmup` must be positive.")
         if num_samples <= 0 or num_chains <= 0:
@@ -241,7 +424,44 @@ class NumpyroModel(ABC):
         progress_bar: bool = True,
         model_kwargs: Mapping[str, Any] | None = None,
     ) -> SviFit:
-        """Fit the model using Stochastic Variational Inference (SVI)."""
+        """Optimize a variational guide and prepare posterior draws.
+
+        Parameters
+        ----------
+        data : Any
+            Prepared training inputs, also supplied to posterior sampling.
+        rng_key : Array
+            JAX random key split between optimization and posterior sampling.
+        num_steps : int, default 25000
+            Number of optimization steps.
+        num_samples : int, default 2000
+            Posterior draws to retain for prediction and saving.
+        guide_factory : GuideFactory or None, optional
+            Factory accepting the model callable. Defaults to ``make_guide``.
+        optimizer : optax.GradientTransformation or None, optional
+            Configured optimizer. Defaults to ``make_optimizer``.
+        loss : ELBO or None, optional
+            Variational objective. Defaults to ``make_loss``.
+        progress_bar : bool, default True
+            Whether to display optimization progress.
+        model_kwargs : Mapping[str, Any] or None, optional
+            Fixed model and guide arguments, retained for prediction and saving.
+
+        Returns
+        -------
+        SviFit
+            Fitted guide, optimized parameters, losses, and model arguments.
+
+        Raises
+        ------
+        ValueError
+            If optimization steps or posterior samples are not positive.
+
+        Notes
+        -----
+        Replaces fitted state only after optimization, posterior sampling,
+        and artifact construction succeed.
+        """
         if num_steps <= 0:
             raise ValueError("`num_steps` must be positive.")
         if num_samples <= 0:
@@ -275,7 +495,6 @@ class NumpyroModel(ABC):
             params=result.params,
             losses=result.losses,
             model_kwargs=kwargs,
-            state=result.state,
         )
 
         # Sample directly from the local fitted guide. Calling the instance's
@@ -307,10 +526,34 @@ class NumpyroModel(ABC):
         self,
         *,
         rng_key: Array,
-        num_samples: int = 1_000,
+        num_samples: int = 2_000,
         data: Any,
     ) -> Samples:
-        """Draw from the fitted SVI approximation without changing stored state."""
+        """Generate additional SVI draws without changing stored draws.
+
+        Parameters
+        ----------
+        rng_key : Array
+            JAX random key for posterior sampling.
+        num_samples : int, default 2000
+            Number of posterior draws to generate.
+        data : Any
+            Fitting context required by the guide.
+
+        Returns
+        -------
+        dict[str, Array]
+            Posterior draws with one leading draw dimension.
+
+        Raises
+        ------
+        RuntimeError
+            If no live fit result exists, including after loading.
+        TypeError
+            If the live fit result is not an SVI fit.
+        ValueError
+            If the number of samples is not positive.
+        """
         fitted = self._require_fit()
 
         if not isinstance(fitted, SviFit):
@@ -332,7 +575,31 @@ class NumpyroModel(ABC):
         )
 
     def get_samples(self, *, group_by_chain: bool = True) -> Samples:
-        """Retrieve samples from the fitted MCMC model."""
+        """Retrieve collected MCMC draws without sampling again.
+
+        Parameters
+        ----------
+        group_by_chain : bool, default True
+            Preserve leading ``(chain, draw)`` dimensions. If False, combine
+            them into one draw dimension.
+
+        Returns
+        -------
+        dict[str, Array]
+            Collected values with the requested leading dimensions.
+
+        Raises
+        ------
+        RuntimeError
+            If no live fit result exists, including after loading.
+        TypeError
+            If the live fit result is not an MCMC fit.
+
+        Notes
+        -----
+        Use ``posterior.samples`` to access prediction draws after either
+        fitting method or loading.
+        """
         fitted = self._require_fit()
 
         if not isinstance(fitted, McmcFit):
@@ -355,7 +622,37 @@ class NumpyroModel(ABC):
         model_kwargs: Mapping[str, Any] | None = None,
         return_sites: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
-        """Generate predictions using the model's posterior."""
+        """Generate predictions conditional on prepared posterior draws.
+
+        Parameters
+        ----------
+        data : Any
+            Prepared prediction inputs supplied to the model.
+        rng_key : Array
+            JAX random key controlling predictive randomness.
+        samples : Samples or None, optional
+            Replacement posterior draws with one leading draw dimension.
+            Defaults to the stored draws without modifying them.
+        model_kwargs : Mapping[str, Any] or None, optional
+            Overrides for stored model arguments, applied to this call only.
+        return_sites : tuple[str, ...] or None, optional
+            Site names to return. None uses NumPyro's default selection.
+
+        Returns
+        -------
+        dict[str, Any]
+            Predictive values keyed by site name, with a leading draw dimension.
+
+        Raises
+        ------
+        RuntimeError
+            If no posterior artifact exists.
+
+        Notes
+        -----
+        Requires fitting or loading even when replacement samples are supplied.
+        Does not generate guide draws or modify the stored posterior.
+        """
         posterior = self.posterior
         if posterior is None:
             raise RuntimeError("Fit or load the model before predicting.")
@@ -376,22 +673,85 @@ class NumpyroModel(ABC):
         return predictive(rng_key, data=data, **kwargs)
 
     def get_config(self) -> dict[str, Any]:
-        """Subclasses return JSON-compatible constructor arguments."""
+        """Return constructor settings needed to reconstruct this model.
+
+        Returns
+        -------
+        dict[str, Any]
+            JSON-compatible settings; empty by default.
+
+        Notes
+        -----
+        Subclasses with constructor arguments should override this method.
+        """
         return {}
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> Self:
-        """Override if reconstruction requires more than constructor kwargs."""
+        """Reconstruct a model without fitted state.
+
+        Parameters
+        ----------
+        config : dict[str, Any]
+            Constructor arguments returned by ``get_config``.
+
+        Returns
+        -------
+        Self
+            Model constructed from the supplied settings.
+
+        Notes
+        -----
+        Override when reconstruction requires more than constructor keywords.
+        """
         return cls(**config)
 
     def save(self, directory: str | Path) -> None:
+        """Save the prepared posterior without serializing training state.
+
+        Parameters
+        ----------
+        directory : str or Path
+            Destination for metadata and arrays. Existing artifact files are
+            overwritten; missing directories are created.
+
+        Raises
+        ------
+        RuntimeError
+            If the model has not been fitted or loaded.
+        TypeError
+            If artifact arrays or configuration cannot be serialized.
+        ValueError
+            If configuration contains nonfinite floating-point values.
+        """
         if self.posterior is None:
-            raise RuntimeError("Prepare posterior draws before saving.")
+            raise RuntimeError("Fit or load the model before saving.")
 
         self.posterior.save(directory)
 
     @classmethod
     def load(cls, directory: str | Path) -> Self:
+        """Restore a prediction-ready model from a posterior artifact.
+
+        Parameters
+        ----------
+        directory : str or Path
+            Directory containing artifact metadata and compressed arrays.
+
+        Returns
+        -------
+        Self
+            Model with ``posterior`` populated and no live fit result.
+
+        Raises
+        ------
+        ValueError
+            If the artifact's model name differs from this class's name.
+
+        Notes
+        -----
+        Does not restore the fitted guide, losses, or sampler diagnostics.
+        """
         posterior = PosteriorArtifact.load(directory)
 
         if posterior.model_name != cls.name:
@@ -403,7 +763,10 @@ class NumpyroModel(ABC):
 
     def _require_fit(self) -> SviFit | McmcFit:
         if self.fit_result is None:
-            raise RuntimeError("Fit the model before requesting posterior output.")
+            raise RuntimeError(
+                "This operation requires a live fit result. Call fit_svi() or fit_mcmc(); "
+                "loaded models expose saved draws through posterior.samples."
+            )
         return self.fit_result
 
     def _make_posterior(
