@@ -10,11 +10,9 @@ from typing import Any, ClassVar, Literal, Self
 import jax.numpy as jnp
 import numpy as np
 import optax
-from cyclopts import Parameter
 from jax import Array, device_get, random
 from numpyro.infer import ELBO, MCMC, NUTS, SVI, Predictive, Trace_ELBO, initialization
 from numpyro.infer.autoguide import AutoGuide, AutoNormal
-from pydantic import BaseModel
 
 type Inference = Literal["mcmc", "svi"]
 type ChainMethod = Literal["parallel", "sequential", "vectorized"]
@@ -182,7 +180,6 @@ class NumpyroModel(ABC):
         model_kwargs: Mapping[str, Any] | None = None,
         kernel_kwargs: Mapping[str, Any] | None = None,
         extra_fields: tuple[str, ...] = ("diverging"),
-        **kwargs,
     ) -> McmcFit:
         """Fit the model using Markov Chain Monte Carlo (MCMC)."""
         if num_warmup <= 0:
@@ -243,7 +240,6 @@ class NumpyroModel(ABC):
         loss: ELBO | None = None,
         progress_bar: bool = True,
         model_kwargs: Mapping[str, Any] | None = None,
-        **kwargs,
     ) -> SviFit:
         """Fit the model using Stochastic Variational Inference (SVI)."""
         if num_steps <= 0:
@@ -358,9 +354,8 @@ class NumpyroModel(ABC):
         samples: Samples | None = None,
         model_kwargs: Mapping[str, Any] | None = None,
         return_sites: tuple[str, ...] | None = None,
-        **kwargs,
     ) -> dict[str, Any]:
-        """Generate predictions using explicit or automatically obtained draws."""
+        """Generate predictions using the model's posterior."""
         posterior = self.posterior
         if posterior is None:
             raise RuntimeError("Fit or load the model before predicting.")

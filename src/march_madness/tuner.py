@@ -11,7 +11,7 @@ from optuna.samplers import TPESampler
 from sklearn.metrics import root_mean_squared_error
 
 from march_madness.log import logger
-from march_madness.models.base import McmcParams, SviParams
+from march_madness.models.numpyro_model import McmcParams, SviParams
 from march_madness.settings import OUTPUT_DIR
 from march_madness.trainer import Trainer
 

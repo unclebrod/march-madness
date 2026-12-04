@@ -12,7 +12,7 @@ from march_madness.elo import run_elo
 from march_madness.geocoding import run_geocode
 from march_madness.loader import DataLoader
 from march_madness.log import configure_logging
-from march_madness.models.base import McmcParams, SviParams
+from march_madness.models.numpyro_model import McmcParams, SviParams
 from march_madness.models.ppp import PointsPerPossessionTrainer
 from march_madness.odds import run_odds
 from march_madness.settings import OUTPUT_DIR

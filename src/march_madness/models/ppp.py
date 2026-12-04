@@ -14,7 +14,7 @@ from sklearn.preprocessing import StandardScaler
 from march_madness.encoder import LabelEncoder, SequentialEncoder
 from march_madness.loader import Files
 from march_madness.log import logger
-from march_madness.models.base import NumpyroModel
+from march_madness.models.numpyro_model import NumpyroModel
 from march_madness.settings import OUTPUT_DIR
 from march_madness.trainer import Trainer
 from march_madness.utils import load_best_params, summarize_samples
