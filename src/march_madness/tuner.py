@@ -111,7 +111,7 @@ class Tuner:
     def generate_train_val_data(
         self,
         start_season: int = 2012,
-    ) -> Generator[tuple[pl.DataFrame, pl.DataFrame], None, None]:
+    ) -> Generator[tuple[pl.DataFrame, pl.DataFrame]]:
         """Generate training and validation data for tuning."""
         max_season = self.df["season"].max()
         for season in range(start_season, max_season + 1):

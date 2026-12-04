@@ -8,7 +8,8 @@ import polars as pl
 
 from march_madness.loader import DataLoader
 from march_madness.log import logger
-from march_madness.settings import LEAGUE, OUTPUT_DIR
+from march_madness.settings import OUTPUT_DIR
+from march_madness.types import League
 
 
 class Trainer(ABC):
@@ -19,7 +20,7 @@ class Trainer(ABC):
     def __init__(
         self,
         model: Any | None = None,
-        league: LEAGUE = "M",
+        league: League = "M",
         preprocessors: dict[str, Any] | None = None,
     ) -> None:
         self.model = model if model is not None else self.model_cls()

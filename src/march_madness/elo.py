@@ -72,7 +72,7 @@ def expected_score(
     return 1 / (1 + 10 ** ((opponent_rating - team_rating) / scale_factor))
 
 
-def generate_games(frame: pl.DataFrame) -> Generator[Game, None, None]:
+def generate_games(frame: pl.DataFrame) -> Generator[Game]:
     """Generates Game objects from a DataFrame containing game information."""
     for row in frame.sort("ID").iter_rows(named=True):
         yield Game(

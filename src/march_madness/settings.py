@@ -1,13 +1,10 @@
 """Settings for March Madness modeling."""
 
 from pathlib import Path
-from typing import Literal
 
 ROOT_DIR = Path(__file__).resolve().parents[2]  # go up two levels to march_madness
 DATA_DIR = ROOT_DIR / "data"
 OUTPUT_DIR = ROOT_DIR / "output"
-
-LEAGUE = Literal["M", "W"]
 
 FINAL_FOUR_REGION_SETTINGS = {"W": "X", "X": "W", "Y": "Z", "Z": "Y"}
 WITHIN_REGION_STANDARD_SEED_SETTINGS = {

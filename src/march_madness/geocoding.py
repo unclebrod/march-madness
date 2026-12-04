@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from march_madness.loader import DataLoader, Files
 from march_madness.settings import DATA_DIR
 
-STATUS = Literal[
+type Status = Literal[
     "OK",
     "ZERO_RESULTS",
     "OVER_DAILY_LIMIT",
@@ -20,7 +20,7 @@ STATUS = Literal[
     "INVALID_REQUEST",
     "UNKNOWN_ERROR",
 ]
-LOCATION_TYPE = Literal[
+type LocationType = Literal[
     "ROOFTOP",
     "RANGE_INTERPOLATED",
     "GEOMETRIC_CENTER",
@@ -56,7 +56,7 @@ class AddressComponent(BaseModel):
 class Geometry(BaseModel):
     bounds: Bounds | None = None
     location: Location
-    location_type: LOCATION_TYPE
+    location_type: LocationType
     viewport: Bounds
 
 
@@ -76,12 +76,12 @@ class ElevationResult(BaseModel):
 
 class GeocodeResponse(BaseModel):
     results: list[GeocodeResult]
-    status: STATUS
+    status: Status
 
 
 class ElevationResponse(BaseModel):
     results: list[ElevationResult]
-    status: STATUS
+    status: Status
 
 
 def fetch_geocode(city: str, state: str, api_key: str | None = None) -> GeocodeResponse:
@@ -110,7 +110,7 @@ def fetch_elevation(lat: float, lng: float, api_key: str | None = None) -> Eleva
     return ElevationResponse.model_validate(response.json())
 
 
-def geocode_cities() -> None:
+def run_geocode() -> None:
     """Main function to geocode cities and save results to CSV."""
     data_loader = DataLoader(league="M")
     cities = data_loader.read(Files.cities)
