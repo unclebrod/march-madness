@@ -210,6 +210,10 @@ def build_team_game_box_scores(frame: pl.DataFrame) -> pl.DataFrame:
     # Paired team features swap above; these unpaired features are relative to team 1.
     signed_columns = {
         "spread",
+        "travel_distance_diff",
+        "elevation_diff",
+        "log_travel_distance_diff",
+        "log_elevation_diff",
         "b2b_diff",
         "2in3_diff",
         "3in4_diff",
@@ -590,10 +594,8 @@ class DataLoader:
             .with_columns(
                 # Will use convention of team1 - team2 for consistency with spread
                 **{
-                    "team1_travel_distance_diff": pl.col("team1_travel_distance").sub(pl.col("team2_travel_distance")),
-                    "team1_elevation_diff": pl.col("team1_elevation").sub(pl.col("team2_elevation")),
-                    "team2_travel_distance_diff": pl.col("team2_travel_distance").sub(pl.col("team1_travel_distance")),
-                    "team2_elevation_diff": pl.col("team2_elevation").sub(pl.col("team1_elevation")),
+                    "travel_distance_diff": pl.col("team1_travel_distance").sub(pl.col("team2_travel_distance")),
+                    "elevation_diff": pl.col("team1_elevation").sub(pl.col("team2_elevation")),
                     "b2b_diff": pl.col("team1_b2b").sub(pl.col("team2_b2b")),
                     "2in3_diff": pl.col("team1_2in3").sub(pl.col("team2_2in3")),
                     "3in4_diff": pl.col("team1_3in4").sub(pl.col("team2_3in4")),
@@ -601,18 +603,12 @@ class DataLoader:
                 },
             )
             .with_columns(
-                team1_log_travel_distance_diff=pl.when(pl.col("team1_travel_distance_diff").gt(0))
-                .then(pl.col("team1_travel_distance_diff").log1p())
-                .otherwise(pl.col("team1_travel_distance_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
-                team1_log_elevation_diff=pl.when(pl.col("team1_elevation_diff").gt(0))
-                .then(pl.col("team1_elevation_diff").log1p())
-                .otherwise(pl.col("team1_elevation_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
-                team2_log_travel_distance_diff=pl.when(pl.col("team2_travel_distance_diff").gt(0))
-                .then(pl.col("team2_travel_distance_diff").log1p())
-                .otherwise(pl.col("team2_travel_distance_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
-                team2_log_elevation_diff=pl.when(pl.col("team2_elevation_diff").gt(0))
-                .then(pl.col("team2_elevation_diff").log1p())
-                .otherwise(pl.col("team2_elevation_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
+                log_travel_distance_diff=pl.when(pl.col("travel_distance_diff").gt(0))
+                .then(pl.col("travel_distance_diff").log1p())
+                .otherwise(pl.col("travel_distance_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
+                log_elevation_diff=pl.when(pl.col("elevation_diff").gt(0))
+                .then(pl.col("elevation_diff").log1p())
+                .otherwise(pl.col("elevation_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
                 fatigue_effect_1=pl.col("b2b_diff"),
                 fatigue_score_diff=pl.sum_horizontal(
                     [
@@ -736,10 +732,8 @@ class DataLoader:
                 team2_4in5=pl.lit(0),
                 days_into_season_norm=pl.lit(1),
                 days_into_season_norm_sq=pl.lit(1),
-                team1_log_travel_distance_diff=pl.lit(0),
-                team1_log_elevation_diff=pl.lit(0),
-                team2_log_travel_distance_diff=pl.lit(0),
-                team2_log_elevation_diff=pl.lit(0),
+                log_travel_distance_diff=pl.lit(0),
+                log_elevation_diff=pl.lit(0),
             )
             .filter(pl.col("team1_id").cast(str).str.starts_with("1" if self.league == "M" else "3"))
             .join(
