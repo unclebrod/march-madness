@@ -1,6 +1,7 @@
 """Tuning class for model hyperparameters."""
 
 import json
+import logging
 from collections.abc import Generator
 from pathlib import Path
 
@@ -12,8 +13,6 @@ from sklearn.metrics import root_mean_squared_error
 
 from march_madness.settings import OUTPUT_DIR
 from march_madness.trainer import Trainer
-
-import logging
 
 logger = logging.getLogger(__name__)
 

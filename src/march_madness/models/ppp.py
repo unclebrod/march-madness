@@ -67,8 +67,6 @@ RELATIVE_CONTEXT_COLUMNS = [
 ]
 
 
-
-
 @dataclass
 class PointsPerPossessionData:
     context_shared: jnp.ndarray  # fixed effects, directionally invariant
@@ -120,7 +118,8 @@ class PointsPerPossessionModel(NumpyroModel):
         self,
         data: PointsPerPossessionData,
         alpha: float = 1.0,  # recency weighting parameter; higher values correspond to more weight on recent games
-        beta_ppp_std: float = 0.05,
+        beta_ppp_shared_std: float = 0.05,
+        beta_ppp_relative_std: float = 0.05,
         beta_pace_std: float = 0.05,
         offense_global_mean_std: float = 0.3,
         defense_global_mean_std: float = 0.1,
@@ -140,13 +139,18 @@ class PointsPerPossessionModel(NumpyroModel):
     ) -> None:
 
         # ---- Fixed effects matrices ----
-        n_games = data.context.shape[0]
+        n_games = data.context_shared.shape[0]
         n_context_shared = data.context_shared.shape[1]
         n_context_relative = data.context_relative.shape[1]
 
-        beta_ppp_shared = numpyro.sample("beta_ppp_shared", dist.Normal(0, beta_ppp_std).expand((n_context_shared,)))
-        beta_ppp_relative = numpyro.sample("beta_ppp_relative", dist.Normal(0, beta_ppp_std).expand((n_context_relative,)))
-        # For pace, we just look at shared context since it's split between teams
+        # Separate scales allow independent regularization of common and relative effects.
+        beta_ppp_shared = numpyro.sample(
+            "beta_ppp_shared", dist.Normal(0, beta_ppp_shared_std).expand((n_context_shared,))
+        )
+        beta_ppp_relative = numpyro.sample(
+            "beta_ppp_relative", dist.Normal(0, beta_ppp_relative_std).expand((n_context_relative,))
+        )
+        # Shared pace must remain unchanged when the two teams are swapped.
         beta_pace = numpyro.sample("beta_pace", dist.Normal(0, beta_pace_std).expand((n_context_shared,)))
 
         fixed_effects_ppp_shared = jnp.dot(data.context_shared, beta_ppp_shared)

@@ -1,5 +1,6 @@
 """Trainer class for March Madness modeling."""
 
+import logging
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar, Self
 
@@ -9,8 +10,6 @@ import polars as pl
 from march_madness.loader import DataLoader
 from march_madness.settings import OUTPUT_DIR
 from march_madness.types import League
-
-import logging
 
 logger = logging.getLogger(__name__)
 
