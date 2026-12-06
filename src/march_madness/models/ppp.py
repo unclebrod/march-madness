@@ -1,5 +1,6 @@
 """Points per possession probabilistic model."""
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,38 +14,65 @@ from sklearn.preprocessing import StandardScaler
 
 from march_madness.encoder import LabelEncoder, SequentialEncoder
 from march_madness.loader import Files
-from march_madness.log import logger
 from march_madness.models.numpyro_model import NumpyroModel
 from march_madness.settings import OUTPUT_DIR
 from march_madness.trainer import Trainer
 from march_madness.utils import load_best_params, summarize_samples
 
-CONTEXT_INDICATOR_COLUMNS = [
+logger = logging.getLogger(__name__)
+
+INDICATOR_COLUMNS = [
     "is_ncaa_tourney",
     "is_conf_tourney",
-    "team1_b2b",
-    "team1_2in3",
-    "team1_3in4",
-    "team1_4in5",
-    "team2_b2b",
-    "team2_2in3",
-    "team2_3in4",
-    "team2_4in5",
+    "b2b_diff",
+    "2in3_diff",
+    "3in4_diff",
+    "4in5_diff",
+    "b2b_diff_abs",
+    "2in3_diff_abs",
+    "3in4_diff_abs",
+    "4in5_diff_abs",
 ]
-
-CONTEXT_NUMERIC_COLUMNS = [
+NUMERIC_COLUMNS = [
     "days_into_season_norm",
     "days_into_season_norm_sq",
-    "team1_log_travel_distance_diff",
-    "team1_log_elevation_diff",
-    "team2_log_travel_distance_diff",
-    "team2_log_elevation_diff",
+    "log_travel_distance_diff",
+    "log_elevation_change_diff",
+    "b2b_total",
+    "2in3_total",
+    "3in4_total",
+    "4in5_total",
 ]
+SHARED_CONTEXT_COLUMNS = [
+    "is_ncaa_tourney",
+    "is_conf_tourney",
+    "days_into_season_norm",
+    "days_into_season_norm_sq",
+    "b2b_total",
+    "2in3_total",
+    "3in4_total",
+    "4in5_total",
+    "b2b_diff_abs",
+    "2in3_diff_abs",
+    "3in4_diff_abs",
+    "4in5_diff_abs",
+]
+RELATIVE_CONTEXT_COLUMNS = [
+    "b2b_diff",
+    "2in3_diff",
+    "3in4_diff",
+    "4in5_diff",
+    "log_travel_distance_diff",
+    "log_elevation_change_diff",
+]
+
+
 
 
 @dataclass
 class PointsPerPossessionData:
-    context: jnp.ndarray  # fixed effects (tournament, travel, rest, elevation, etc.)
+    context_shared: jnp.ndarray  # fixed effects, directionally invariant
+    context_relative: jnp.ndarray  # fixed effects, relative to team1 vs team2
 
     n_teams: int | None  # number of unique teams
     n_seasons: int | None  # number of unique seasons
@@ -91,7 +119,7 @@ class PointsPerPossessionModel(NumpyroModel):
     def model(
         self,
         data: PointsPerPossessionData,
-        alpha: float = 1.0,  # recency weighting parameter, where higher values correspond to more weight on recent games
+        alpha: float = 1.0,  # recency weighting parameter; higher values correspond to more weight on recent games
         beta_ppp_std: float = 0.05,
         beta_pace_std: float = 0.05,
         offense_global_mean_std: float = 0.3,
@@ -113,13 +141,17 @@ class PointsPerPossessionModel(NumpyroModel):
 
         # ---- Fixed effects matrices ----
         n_games = data.context.shape[0]
-        n_context = data.context.shape[1]
+        n_context_shared = data.context_shared.shape[1]
+        n_context_relative = data.context_relative.shape[1]
 
-        beta_ppp = numpyro.sample("beta_ppp", dist.Normal(0, beta_ppp_std).expand((n_context,)))
-        beta_pace = numpyro.sample("beta_pace", dist.Normal(0, beta_pace_std).expand((n_context,)))
+        beta_ppp_shared = numpyro.sample("beta_ppp_shared", dist.Normal(0, beta_ppp_std).expand((n_context_shared,)))
+        beta_ppp_relative = numpyro.sample("beta_ppp_relative", dist.Normal(0, beta_ppp_std).expand((n_context_relative,)))
+        # For pace, we just look at shared context since it's split between teams
+        beta_pace = numpyro.sample("beta_pace", dist.Normal(0, beta_pace_std).expand((n_context_shared,)))
 
-        fixed_effects_ppp = jnp.dot(data.context, beta_ppp)
-        fixed_effects_pace = jnp.dot(data.context, beta_pace)
+        fixed_effects_ppp_shared = jnp.dot(data.context_shared, beta_ppp_shared)
+        fixed_effects_ppp_relative = jnp.dot(data.context_relative, beta_ppp_relative)
+        fixed_effects_pace = jnp.dot(data.context_shared, beta_pace)
 
         # ---- Recency weighting ----
         if data.recency_weight is not None:
@@ -211,7 +243,8 @@ class PointsPerPossessionModel(NumpyroModel):
             - team2_defense
             # + team1_coach
             # - team2_coach
-            + fixed_effects_ppp
+            + fixed_effects_ppp_shared
+            + fixed_effects_ppp_relative
             + (hca_team[data.team1] * data.team1_home)
         )
         team2_ppp = softplus(
@@ -219,7 +252,8 @@ class PointsPerPossessionModel(NumpyroModel):
             - team1_defense
             # + team2_coach
             # - team1_coach
-            + fixed_effects_ppp
+            + fixed_effects_ppp_shared
+            - fixed_effects_ppp_relative
             + (hca_team[data.team2] * data.team2_home)
         )
 

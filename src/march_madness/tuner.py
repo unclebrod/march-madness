@@ -10,10 +10,12 @@ from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
 from sklearn.metrics import root_mean_squared_error
 
-from march_madness.log import logger
-from march_madness.models.numpyro_model import McmcParams, SviParams
 from march_madness.settings import OUTPUT_DIR
 from march_madness.trainer import Trainer
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class Tuner:
@@ -29,8 +31,8 @@ class Tuner:
         inference: str = "svi",
         num_samples: int = 1_000,
         n_trials: int = 100,
-        mcmc_params: McmcParams | None = None,
-        svi_params: SviParams | None = None,
+        # mcmc_params: McmcParams | None = None,
+        # svi_params: SviParams | None = None,
         *,
         save: bool = True,
         **kwargs,
@@ -40,7 +42,7 @@ class Tuner:
         def objective(
             trial: optuna.Trial,
         ) -> float:
-            svi = svi_params or SviParams(num_steps=15_000)
+            # svi = svi_params or SviParams(num_steps=15_000)
 
             # TODO: move params elsewhere to make this more flexible and not specific to PPP model
             params = {
@@ -71,14 +73,14 @@ class Tuner:
             for train_df, test_df in self.generate_train_val_data(**kwargs):
                 trainer = self.trainer_cls(league=self.league)
                 trainer.train(
-                    df=train_df,
+                    frame=train_df,
                     inference=inference,
                     num_samples=num_samples,
-                    mcmc_params=mcmc_params,
-                    svi_params=svi,
+                    # mcmc_params=mcmc_params,
+                    # svi_params=svi,
                     **params,
                 )
-                preds = trainer.predict(df=test_df)
+                preds = trainer.predict(frame=test_df)
 
                 # Accumulate actual scores and predicted scores for evaluation
                 team1_score_true.extend(trainer.predict_df["team1_score"].to_list())

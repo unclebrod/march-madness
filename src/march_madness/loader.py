@@ -211,9 +211,9 @@ def build_team_game_box_scores(frame: pl.DataFrame) -> pl.DataFrame:
     signed_columns = {
         "spread",
         "travel_distance_diff",
-        "elevation_diff",
+        "elevation_change_diff",
         "log_travel_distance_diff",
-        "log_elevation_diff",
+        "log_elevation_change_diff",
         "b2b_diff",
         "2in3_diff",
         "3in4_diff",
@@ -584,31 +584,41 @@ class DataLoader:
                 elevation=_fill_null_location(null_col="elevation"),
             )
             .with_columns(
-                team1_travel_distance=pl.when(pl.col("team1_loc").eq("H"))
-                .then(0)
-                .otherwise(haversine(lat1="team1_lat", lon1="team1_lng", lat2="lat", lon2="lng")),
-                team2_travel_distance=pl.when(pl.col("team2_loc").eq("H"))
-                .then(0)
-                .otherwise(haversine(lat1="team2_lat", lon1="team2_lng", lat2="lat", lon2="lng")),
+                team1_travel_distance=haversine(lat1="team1_lat", lon1="team1_lng", lat2="lat", lon2="lng"),
+                team2_travel_distance=haversine(lat1="team2_lat", lon1="team2_lng", lat2="lat", lon2="lng"),
+                team1_elevation_change=pl.col("elevation").sub(pl.col("team1_elevation")),
+                team2_elevation_change=pl.col("elevation").sub(pl.col("team2_elevation")),
             )
             .with_columns(
                 # Will use convention of team1 - team2 for consistency with spread
                 **{
                     "travel_distance_diff": pl.col("team1_travel_distance").sub(pl.col("team2_travel_distance")),
-                    "elevation_diff": pl.col("team1_elevation").sub(pl.col("team2_elevation")),
+                    "elevation_change_diff": pl.col("team1_elevation_change").sub(pl.col("team2_elevation_change")),
                     "b2b_diff": pl.col("team1_b2b").sub(pl.col("team2_b2b")),
                     "2in3_diff": pl.col("team1_2in3").sub(pl.col("team2_2in3")),
                     "3in4_diff": pl.col("team1_3in4").sub(pl.col("team2_3in4")),
                     "4in5_diff": pl.col("team1_4in5").sub(pl.col("team2_4in5")),
+                    "b2b_total": pl.col("team1_b2b").add(pl.col("team2_b2b")),
+                    "2in3_total": pl.col("team1_2in3").add(pl.col("team2_2in3")),
+                    "3in4_total": pl.col("team1_3in4").add(pl.col("team2_3in4")),
+                    "4in5_total": pl.col("team1_4in5").add(pl.col("team2_4in5")),
                 },
+            )
+            .with_columns(
+                **{
+                    "b2b_diff_abs": pl.col("b2b_diff").abs(),
+                    "2in3_diff_abs": pl.col("2in3_diff").abs(),
+                    "3in4_diff_abs": pl.col("3in4_diff").abs(),
+                    "4in5_diff_abs": pl.col("4in5_diff").abs(),
+                }
             )
             .with_columns(
                 log_travel_distance_diff=pl.when(pl.col("travel_distance_diff").gt(0))
                 .then(pl.col("travel_distance_diff").log1p())
                 .otherwise(pl.col("travel_distance_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
-                log_elevation_diff=pl.when(pl.col("elevation_diff").gt(0))
-                .then(pl.col("elevation_diff").log1p())
-                .otherwise(pl.col("elevation_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
+                log_elevation_change_diff=pl.when(pl.col("elevation_change_diff").gt(0))
+                .then(pl.col("elevation_change_diff").log1p())
+                .otherwise(pl.col("elevation_change_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
                 fatigue_effect_1=pl.col("b2b_diff"),
                 fatigue_score_diff=pl.sum_horizontal(
                     [
@@ -733,7 +743,7 @@ class DataLoader:
                 days_into_season_norm=pl.lit(1),
                 days_into_season_norm_sq=pl.lit(1),
                 log_travel_distance_diff=pl.lit(0),
-                log_elevation_diff=pl.lit(0),
+                log_elevation_change_diff=pl.lit(0),
             )
             .filter(pl.col("team1_id").cast(str).str.starts_with("1" if self.league == "M" else "3"))
             .join(

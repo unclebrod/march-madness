@@ -7,9 +7,12 @@ import joblib
 import polars as pl
 
 from march_madness.loader import DataLoader
-from march_madness.log import logger
 from march_madness.settings import OUTPUT_DIR
 from march_madness.types import League
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class Trainer(ABC):
@@ -31,17 +34,17 @@ class Trainer(ABC):
         self.predict_df = None
 
     @abstractmethod
-    def train(self, df: pl.DataFrame, **kwargs) -> None:
+    def train(self, frame: pl.DataFrame, **kwargs) -> None:
         """Method responsible for training the model."""
         pass
 
     @abstractmethod
-    def predict(self, df: pl.DataFrame, **kwargs) -> pl.DataFrame:
+    def predict(self, frame: pl.DataFrame, **kwargs) -> pl.DataFrame:
         """Method responsible for generating predictions."""
         pass
 
     @abstractmethod
-    def generate_data(self, df: pl.DataFrame, *, predict: bool = False, **kwargs) -> Any:
+    def generate_data(self, frame: pl.DataFrame, *, predict: bool = False, **kwargs) -> Any:
         """Method responsible for generating data for training or prediction."""
         pass
 

@@ -1,5 +1,6 @@
 """Encoder classes."""
 
+import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import ClassVar, Self
@@ -8,8 +9,9 @@ import dill as pickle
 import numpy as np
 import polars as pl
 
-from march_madness.log import logger
 from march_madness.settings import OUTPUT_DIR
+
+logger = logging.getLogger(__name__)
 
 ARRAY = pl.DataFrame | pl.Series | np.ndarray
 

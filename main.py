@@ -12,7 +12,6 @@ from march_madness.elo import run_elo
 from march_madness.geocoding import run_geocode
 from march_madness.loader import DataLoader
 from march_madness.log import configure_logging
-from march_madness.models.numpyro_model import McmcParams, SviParams
 from march_madness.models.ppp import PointsPerPossessionTrainer
 from march_madness.odds import run_odds
 from march_madness.settings import OUTPUT_DIR
@@ -34,20 +33,20 @@ def train(
     model: str = "ppp",
     inference: str = "svi",
     num_samples: int = 2_000,
-    mcmc_params: McmcParams | None = None,
-    svi_params: SviParams | None = None,
+    # mcmc_params: McmcParams | None = None,
+    # svi_params: SviParams | None = None,
     *,
     save: bool = True,
 ) -> None:
     data_constructor = DataLoader(league=league)
     trainer = TRAINER_MAP[model](league=league)
-    df = data_constructor.load_game_team_box_scores()
+    frame = data_constructor.load_game_box_scores()
     trainer.train(
-        df=df,
+        frame=frame,
         inference=inference,
         num_samples=num_samples,
-        mcmc_params=mcmc_params,
-        svi_params=svi_params,
+        # mcmc_params=mcmc_params,
+        # svi_params=svi_params,
     )
     # preds = trainer.predict(df=df)  # Generate predictions on training data for evaluation
     if save:
@@ -71,8 +70,8 @@ def tune(
     model: str = "ppp",
     inference: str = "svi",
     num_samples: int = 1_000,
-    mcmc_params: McmcParams | None = None,
-    svi_params: SviParams | None = None,
+    # mcmc_params: McmcParams | None = None,
+    # svi_params: SviParams | None = None,
     n_trials: int = 50,
 ) -> None:
     data_constructor = DataLoader(league=league)
@@ -87,8 +86,8 @@ def tune(
         inference=inference,
         num_samples=num_samples,
         n_trials=n_trials,
-        mcmc_params=mcmc_params,
-        svi_params=svi_params,
+        # mcmc_params=mcmc_params,
+        # svi_params=svi_params,
     )
 
 
@@ -104,7 +103,7 @@ def submit(
         data_constructor = DataLoader(league=league)
         df = data_constructor.load_test_data(season=season)
         trainer = TRAINER_MAP[model].load(path=league)
-        preds = trainer.predict(df=df)
+        preds = trainer.predict(frame=df)
         df_list.append(preds)
     submission = pl.concat(df_list, how="vertical_relaxed")
     submission.select(
