@@ -58,7 +58,6 @@ select = [
     "E",        # pycodestyle errors
     "W",        # pycodestyle warnings
     "I",        # isort
-    "N",        # pep8-naming
     "UP",       # pyupgrade
     "B",        # flake8-bugbear
     "PTH",      # flake8-use-pathlib
