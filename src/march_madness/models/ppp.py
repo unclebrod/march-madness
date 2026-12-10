@@ -69,6 +69,21 @@ PPP_RELATIVE_CONTEXT_COLUMNS = [
     "log_elevation_change_diff",
 ]
 
+# Inputs shared by training and prediction; observations, recency weights,
+# and reporting metadata stay outside the preprocessor.
+PPP_FEATURE_COLUMNS = [
+    *PPP_NUMERIC_UNSCALED_COLUMNS,
+    *PPP_NUMERIC_SCALED_COLUMNS,
+    "season",
+    "team1_id",
+    "team2_id",
+    "team1_coach",
+    "team2_coach",
+    "minutes",
+    "team1_home",
+    "team2_home",
+]
+
 
 def filter_ppp_frame(frame: pl.DataFrame) -> pl.DataFrame:
     filter_columns = [
@@ -137,17 +152,19 @@ def make_ppp_pipeline(*, season_padding: int = 1) -> Pipeline:
     )
     coach_pipeline = Pipeline(
         [
-            "fill_missing_coaches",
-            FunctionTransformer(
-                fill_missing_coaches,
-                validate=False,
-                feature_names_out="one-to-one",
+            (
+                "fill_missing_coaches",
+                FunctionTransformer(
+                    fill_missing_coaches,
+                    validate=False,
+                    feature_names_out="one-to-one",
+                ),
             ),
             ("encode", LabelEncoder()),
         ]
     )
 
-    column_transformer = ColumnTransformer(
+    return ColumnTransformer(
         transformers=[
             (
                 "numeric_unscaled",
@@ -166,19 +183,6 @@ def make_ppp_pipeline(*, season_padding: int = 1) -> Pipeline:
         ],
         remainder="passthrough",
         verbose_feature_names_out=False,
-    )
-    return Pipeline(
-        [
-            (
-                "filter_frame",
-                FunctionTransformer(
-                    filter_ppp_frame,
-                    validate=False,
-                    feature_names_out="one-to-one",
-                ),
-            ),
-            ("column_transform", column_transformer),
-        ]
     ).set_output(transform="polars")
 
 
@@ -414,8 +418,12 @@ class PointsPerPossessionTrainer(Trainer):
         frame: pl.DataFrame,
         **kwargs,
     ) -> None:
-        train_frame = self.pipeline.fit_transform(frame)
-        data = self.generate_data(train_frame, predict=False)
+        observation_frame = filter_ppp_frame(frame)
+        feature_frame = self.pipeline.fit_transform(observation_frame).select(PPP_FEATURE_COLUMNS)
+        data = self.generate_data(
+            feature_frame=feature_frame,
+            observation_frame=observation_frame,
+        )
         rng_key = jax.random.key(self.seed)
         self.model.fit_svi(
             data=data,
@@ -426,7 +434,7 @@ class PointsPerPossessionTrainer(Trainer):
 
     def predict(self, frame: pl.DataFrame, **kwargs) -> pl.DataFrame:
         predict_frame = self.pipeline.transform(frame)
-        data = self.generate_data(predict_frame, predict=True)
+        data = self.generate_data(feature_frame=predict_frame)
         rng_key = jax.random.key(self.seed)
         samples = self.model.predict(
             data=data,
@@ -463,28 +471,32 @@ class PointsPerPossessionTrainer(Trainer):
 
     def generate_data(
         self,
-        frame: pl.DataFrame,
+        feature_frame: pl.DataFrame,
         *,
-        predict: bool = False,
+        observation_frame: pl.DataFrame | None = None,
     ) -> PointsPerPossessionData:
+        team_encoder = self.pipeline.named_transformers_["teams"]
+        season_encoder = self.pipeline.named_transformers_["season"]
+        coach_encoder = self.pipeline.named_transformers_["coaches"].named_steps["encode"]
+
         return PointsPerPossessionData(
-            context_shared=frame.select(PPP_SHARED_CONTEXT_COLUMNS).to_jax(),
-            context_relative=frame.select(PPP_RELATIVE_CONTEXT_COLUMNS).to_jax(),
-            n_teams=len(self.preprocessors["team_encoder"].classes_),
-            n_seasons=len(self.preprocessors["season_encoder"].classes_),
-            n_coaches=len(self.preprocessors["coach_encoder"].classes_),
-            season=frame["season"].to_jax(),
-            team1=frame["team1_id"].to_jax(),
-            team2=frame["team2_id"].to_jax(),
-            team1_coach=frame["team1_coach"].to_jax(),
-            team2_coach=frame["team2_coach"].to_jax(),
-            minutes=frame["minutes"].to_jax(),
-            team1_home=frame["team1_home"].to_jax(),
-            team2_home=frame["team2_home"].to_jax(),
-            avg_poss=frame["avg_poss"].to_jax() if not predict else None,
-            team1_score=frame["team1_score"].to_jax() if not predict else None,
-            team2_score=frame["team2_score"].to_jax() if not predict else None,
-            recency_weight=frame["recency_weight"].to_jax() if not predict else None,
+            context_shared=feature_frame.select(PPP_SHARED_CONTEXT_COLUMNS).to_jax(),
+            context_relative=feature_frame.select(PPP_RELATIVE_CONTEXT_COLUMNS).to_jax(),
+            n_teams=len(team_encoder.classes_),
+            n_seasons=len(season_encoder.classes_),
+            n_coaches=len(coach_encoder.classes_),
+            season=feature_frame["season"].to_jax(),
+            team1=feature_frame["team1_id"].to_jax(),
+            team2=feature_frame["team2_id"].to_jax(),
+            team1_coach=feature_frame["team1_coach"].to_jax(),
+            team2_coach=feature_frame["team2_coach"].to_jax(),
+            minutes=feature_frame["minutes"].to_jax(),
+            team1_home=feature_frame["team1_home"].to_jax(),
+            team2_home=feature_frame["team2_home"].to_jax(),
+            avg_poss=observation_frame["avg_poss"].to_jax() if observation_frame is not None else None,
+            team1_score=observation_frame["team1_score"].to_jax() if observation_frame is not None else None,
+            team2_score=observation_frame["team2_score"].to_jax() if observation_frame is not None else None,
+            recency_weight=observation_frame["recency_weight"].to_jax() if observation_frame is not None else None,
         )
 
     def infer(self, *, save: bool = True, **kwargs) -> PointsPerPossessionInference:
