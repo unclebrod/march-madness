@@ -71,7 +71,7 @@ class Tuner:
 
             for train_df, test_df in self.generate_train_val_data(**kwargs):
                 trainer = self.trainer_cls(league=self.league)
-                trainer.train(
+                trainer.fit(
                     frame=train_df,
                     inference=inference,
                     num_samples=num_samples,

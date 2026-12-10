@@ -14,8 +14,15 @@ from jax import Array, device_get, random
 from numpyro.infer import ELBO, MCMC, NUTS, SVI, Predictive, Trace_ELBO, initialization
 from numpyro.infer.autoguide import AutoGuide, AutoNormal
 
-type Inference = Literal["mcmc", "svi"]
-type ChainMethod = Literal["parallel", "sequential", "vectorized"]
+type Inference = Literal[
+    "mcmc",
+    "svi",
+]
+type ChainMethod = Literal[
+    "parallel",
+    "sequential",
+    "vectorized",
+]
 
 type Samples = dict[str, Array]
 type ModelCallable = Callable[..., Any]

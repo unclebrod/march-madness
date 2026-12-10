@@ -1,13 +1,13 @@
 """Trainer class for March Madness modeling."""
 
+import json
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar
 
-import joblib
 import polars as pl
+from sklearn.pipeline import Pipeline
 
-from march_madness.loader import DataLoader
 from march_madness.settings import OUTPUT_DIR
 from march_madness.types import League
 
@@ -17,23 +17,34 @@ logger = logging.getLogger(__name__)
 class Trainer(ABC):
     """Base trainer class."""
 
-    model_cls: ClassVar[Any]
+    model_name: ClassVar[str]
 
     def __init__(
         self,
-        model: Any | None = None,
         league: League = "M",
-        preprocessors: dict[str, Any] | None = None,
+        pipeline: Pipeline | None = None,
+        params: dict[str, Any] | None = None,
+        *,
+        use_best_params: bool = True,
     ) -> None:
-        self.model = model if model is not None else self.model_cls()
         self.league = league
-        self.preprocessors = preprocessors or {}
-        self.data_loader = DataLoader(league=league)
-        self.train_df = None
-        self.predict_df = None
+        self.pipeline = pipeline
+        self.params = params if params is not None else (self.load_best_params() if use_best_params else {})
+        self.path = OUTPUT_DIR / self.league / self.model_name
+
+    def load_best_params(self) -> dict[str, Any] | None:
+        """Read saved parameters for this model version, returning None when the file is absent."""
+        # TODO: consider adding model version
+        path = self.path / "best_params.json"
+        if not path.exists():
+            return None
+        with path.open(encoding="utf-8") as file:
+            params: dict[str, Any] = json.load(file)
+        logger.info("Loaded best parameters from %s", path)
+        return params
 
     @abstractmethod
-    def train(self, frame: pl.DataFrame, **kwargs) -> None:
+    def fit(self, frame: pl.DataFrame, **kwargs) -> None:
         """Method responsible for training the model."""
         pass
 
@@ -41,32 +52,3 @@ class Trainer(ABC):
     def predict(self, frame: pl.DataFrame, **kwargs) -> pl.DataFrame:
         """Method responsible for generating predictions."""
         pass
-
-    @abstractmethod
-    def generate_data(self, frame: pl.DataFrame, *, predict: bool = False, **kwargs) -> Any:
-        """Method responsible for generating data for training or prediction."""
-        pass
-
-    @abstractmethod
-    def infer(self, **kwargs) -> Any:
-        """Method responsible for running inference."""
-        pass
-
-    def save(self, path: str = "M") -> None:
-        """Saves the trainer instance to disk."""
-        save_to = OUTPUT_DIR / f"{path}/{self.model.name}/trainer.joblib"
-        joblib.dump(self.preprocessors, save_to)
-        self.model.save(path=path)
-        logger.info(f"Saved trainer to {save_to}")
-
-    @classmethod
-    def load(cls, path: str = "M") -> Self:
-        """Loads the trainer instance from disk."""
-        model_name = getattr(cls.model_cls, "name", None)
-        if model_name is None:
-            model_name = cls.model_cls().name
-        load_from = OUTPUT_DIR / f"{path}/{model_name}/trainer.joblib"
-        preprocessors = joblib.load(load_from)
-        model = cls.model_cls.load(path=path)
-        logger.info(f"Loaded trainer from {load_from}")
-        return cls(preprocessors=preprocessors, league=path, model=model)

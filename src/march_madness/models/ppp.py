@@ -2,26 +2,29 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import ClassVar
 
+import jax
 import jax.numpy as jnp
 import numpyro
 import numpyro.distributions as dist
 import polars as pl
 from jax.nn import softplus
+from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 from march_madness.encoder import LabelEncoder, SequentialEncoder
 from march_madness.loader import Files
 from march_madness.models.numpyro_model import NumpyroModel
 from march_madness.settings import OUTPUT_DIR
 from march_madness.trainer import Trainer
-from march_madness.utils import load_best_params, summarize_samples
+from march_madness.utils import summarize_samples
 
 logger = logging.getLogger(__name__)
 
-INDICATOR_COLUMNS = [
+PPP_NUMERIC_UNSCALED_COLUMNS = [
     "is_ncaa_tourney",
     "is_conf_tourney",
     "b2b_diff",
@@ -33,7 +36,7 @@ INDICATOR_COLUMNS = [
     "3in4_diff_abs",
     "4in5_diff_abs",
 ]
-NUMERIC_COLUMNS = [
+PPP_NUMERIC_SCALED_COLUMNS = [
     "days_into_season_norm",
     "days_into_season_norm_sq",
     "log_travel_distance_diff",
@@ -43,7 +46,7 @@ NUMERIC_COLUMNS = [
     "3in4_total",
     "4in5_total",
 ]
-SHARED_CONTEXT_COLUMNS = [
+PPP_SHARED_CONTEXT_COLUMNS = [
     "is_ncaa_tourney",
     "is_conf_tourney",
     "days_into_season_norm",
@@ -57,7 +60,7 @@ SHARED_CONTEXT_COLUMNS = [
     "3in4_diff_abs",
     "4in5_diff_abs",
 ]
-RELATIVE_CONTEXT_COLUMNS = [
+PPP_RELATIVE_CONTEXT_COLUMNS = [
     "b2b_diff",
     "2in3_diff",
     "3in4_diff",
@@ -65,6 +68,118 @@ RELATIVE_CONTEXT_COLUMNS = [
     "log_travel_distance_diff",
     "log_elevation_change_diff",
 ]
+
+
+def filter_ppp_frame(frame: pl.DataFrame) -> pl.DataFrame:
+    filter_columns = [
+        "team1_score",
+        "team2_score",
+        "avg_poss",
+        "season",
+        "team1_id",
+        "team2_id",
+    ]
+    filtered_frame = frame.filter(*(pl.col(col).is_not_null() for col in filter_columns if col in frame.columns))
+    removed_rows = len(frame) - len(filtered_frame)
+    removed_percentage = removed_rows / len(frame) if len(frame) > 0 else 0
+    logger.info(
+        "Removed %s rows with missing values (%.2f%).",
+        removed_rows,
+        removed_percentage,
+    )
+    return filtered_frame
+
+
+def fill_missing_coaches(frame: pl.DataFrame) -> pl.DataFrame:
+    """Provide a fitting category for missing coach names."""
+    coach_columns = [
+        "team1_coach",
+        "team2_coach",
+    ]
+    return frame.with_columns(
+        *(pl.col(col).fill_null("__MISSING_COACH__") for col in coach_columns if col in frame.columns)
+    )
+
+
+def make_ppp_pipeline(*, season_padding: int = 1) -> Pipeline:
+    """Create a pipeline for points per possession modeling."""
+
+    # We want to keep relative context columns separate from shared context columns for scaling purposes.
+    relative_scaled_columns = [x for x in PPP_NUMERIC_SCALED_COLUMNS if x in PPP_RELATIVE_CONTEXT_COLUMNS]
+    shared_scaled_columns = [x for x in PPP_NUMERIC_SCALED_COLUMNS if x not in PPP_RELATIVE_CONTEXT_COLUMNS]
+
+    # Define these sub-pipelines here for readability
+    shared_numeric_pipeline = Pipeline(
+        [
+            (
+                "impute",
+                SimpleImputer(
+                    strategy="mean",
+                    keep_empty_features=True,
+                ),
+            ),
+            ("scale", StandardScaler()),
+        ]
+    )
+    relative_numeric_pipeline = Pipeline(
+        [
+            (
+                "impute",
+                SimpleImputer(
+                    strategy="constant",
+                    fill_value=0,
+                    keep_empty_features=True,
+                ),
+            ),
+            # Preserve transform(-x) == -transform(x).
+            ("scale", StandardScaler(with_mean=False)),
+        ]
+    )
+    coach_pipeline = Pipeline(
+        [
+            "fill_missing_coaches",
+            FunctionTransformer(
+                fill_missing_coaches,
+                validate=False,
+                feature_names_out="one-to-one",
+            ),
+            ("encode", LabelEncoder()),
+        ]
+    )
+
+    column_transformer = ColumnTransformer(
+        transformers=[
+            (
+                "numeric_unscaled",
+                SimpleImputer(
+                    strategy="constant",
+                    fill_value=0,
+                    keep_empty_features=True,
+                ),
+                PPP_NUMERIC_UNSCALED_COLUMNS,
+            ),
+            ("shared_numeric", shared_numeric_pipeline, shared_scaled_columns),
+            ("relative_numeric", relative_numeric_pipeline, relative_scaled_columns),
+            ("season", SequentialEncoder(padding=season_padding), ["season"]),
+            ("teams", LabelEncoder(), ["team1_id", "team2_id"]),
+            ("coaches", coach_pipeline, ["team1_coach", "team2_coach"]),
+        ],
+        remainder="passthrough",
+        verbose_feature_names_out=False,
+    )
+    return Pipeline(
+        [
+            (
+                "filter_frame",
+                FunctionTransformer(
+                    filter_ppp_frame,
+                    validate=False,
+                    feature_names_out="one-to-one",
+                ),
+            ),
+            ("column_transform", column_transformer),
+        ]
+    ).set_output(transform="polars")
 
 
 @dataclass
@@ -74,13 +189,13 @@ class PointsPerPossessionData:
 
     n_teams: int | None  # number of unique teams
     n_seasons: int | None  # number of unique seasons
-    # n_coaches: int | None  # number of unique coaches
+    n_coaches: int | None  # number of unique coaches
 
     season: jnp.ndarray  # season encoding
     team1: jnp.ndarray  # team1 encoding
     team2: jnp.ndarray  # team2 encoding
-    # team1_coach: jnp.ndarray  # team1 coach encoding
-    # team2_coach: jnp.ndarray  # team2 coach encoding
+    team1_coach: jnp.ndarray  # team1 coach encoding
+    team2_coach: jnp.ndarray  # team2 coach encoding
 
     minutes: jnp.ndarray  # game minutes
     team1_home: jnp.ndarray  # is team1 the home team
@@ -130,7 +245,7 @@ class PointsPerPossessionModel(NumpyroModel):
         sigma_offense_team_rate: float = 1.0,
         sigma_defense_team_rate: float = 1.0,
         sigma_pace_team_rate: float = 1.0,
-        # coach_std: float = 0.01,
+        coach_std: float = 0.01,
         hca_team_mu_mean: float = 0.02,
         hca_team_mu_std: float = 0.01,
         hca_team_std: float = 0.02,
@@ -287,59 +402,38 @@ class PointsPerPossessionModel(NumpyroModel):
 class PointsPerPossessionTrainer(Trainer):
     """Trainer for the Points Per Possession model."""
 
-    model_cls = PointsPerPossessionModel
+    model_name: ClassVar[str] = "ppp"
 
-    def __init__(self, preprocessors: dict[str, Any] | None = None, **kwargs) -> None:
-        if preprocessors is None:
-            preprocessors = {
-                "season_encoder": SequentialEncoder(),
-                "team_encoder": LabelEncoder(),
-                "coach_encoder": LabelEncoder(),
-                "imputer": SimpleImputer(strategy="mean"),
-                "scaler": StandardScaler(),
-            }
-        super().__init__(preprocessors=preprocessors, **kwargs)
+    def __init__(self, seed: int = 42, **kwargs) -> None:
+        self.model = PointsPerPossessionModel()
+        self.seed = seed
+        super().__init__(pipeline=make_ppp_pipeline(), **kwargs)
 
-    def _filter_dataframe(self, df: pl.DataFrame) -> pl.DataFrame:
-        filter_columns = [
-            "team1_score",
-            "team2_score",
-            "avg_poss",
-            "season",
-            "team1_id",
-            "team2_id",
-        ]
-        filtered_df = df.filter(*[pl.col(col).is_not_null() for col in filter_columns if col in df.columns])
-        logger.info(
-            f"Removed {len(df) - len(filtered_df)} rows with missing values ({len(filtered_df) / len(df):.2%})."
+    def fit(
+        self,
+        frame: pl.DataFrame,
+        **kwargs,
+    ) -> None:
+        train_frame = self.pipeline.fit_transform(frame)
+        data = self.generate_data(train_frame, predict=False)
+        rng_key = jax.random.key(self.seed)
+        self.model.fit_svi(
+            data=data,
+            rng_key=rng_key,
+            model_kwargs=self.params,
+            **kwargs,
         )
-        return filtered_df
 
-    def train(self, df: pl.DataFrame, *, use_best_params: bool = True, **kwargs) -> None:
-        self.train_df = self._filter_dataframe(df)
-
-        context_num = self.train_df.select(CONTEXT_NUMERIC_COLUMNS).to_numpy()
-        context_num_imputed = self.preprocessors["imputer"].fit_transform(context_num)
-
-        self.preprocessors["scaler"].fit(context_num_imputed)
-        self.preprocessors["season_encoder"].fit(self.train_df["season"])
-        self.preprocessors["team_encoder"].fit(self.train_df.select(["team1_id", "team2_id"]))
-        # self.preprocessors["coach_encoder"].fit(self.train_df.select(["team1_coach", "team2_coach"]))
-
-        data = self.generate_data(self.train_df, predict=False)
-
-        if use_best_params:
-            # TODO: just tuned for men given time constrain - generalize later
-            best_params = load_best_params(league="M", model="ppp")
-            logger.debug(f"Using best params from tuning: \n{best_params}")
-            kwargs.update(best_params)
-
-        self.model.fit(data=data, **kwargs)
-
-    def predict(self, df: pl.DataFrame, *, save: bool = True, **kwargs) -> pl.DataFrame:
-        self.predict_df = self._filter_dataframe(df)
-        data = self.generate_data(self.predict_df, predict=True)
-        samples = self.model.predict(data=data, **kwargs)
+    def predict(self, frame: pl.DataFrame, **kwargs) -> pl.DataFrame:
+        predict_frame = self.pipeline.transform(frame)
+        data = self.generate_data(predict_frame, predict=True)
+        rng_key = jax.random.key(self.seed)
+        samples = self.model.predict(
+            data=data,
+            rng_key=rng_key,
+            model_kwargs=self.params,
+            **kwargs,
+        )
         select_columns = [
             "ID",
             "season",
@@ -354,7 +448,7 @@ class PointsPerPossessionTrainer(Trainer):
         team2_win_prob = (team2_score > team1_score).mean(axis=0)
         team1_win_prob_adj = team1_win_prob / (team1_win_prob + team2_win_prob)
         team2_win_prob_adj = team2_win_prob / (team1_win_prob + team2_win_prob)
-        preds = self.predict_df.select(*[x for x in select_columns if x in self.predict_df.columns]).with_columns(
+        return predict_frame.select(*[x for x in select_columns if x in predict_frame.columns]).with_columns(
             team1_win_prob=pl.Series(team1_win_prob_adj.tolist()),
             team2_win_prob=pl.Series(team2_win_prob_adj.tolist()),
             team1_score=pl.Series(team1_score.mean(axis=0).tolist()),
@@ -366,40 +460,31 @@ class PointsPerPossessionTrainer(Trainer):
             spread=pl.Series(samples["spread"].mean(axis=0).tolist()),
             total=pl.Series(samples["total"].mean(axis=0).tolist()),
         )
-        if save:
-            preds.write_csv(OUTPUT_DIR / f"{self.league}/ppp/preds.csv")
-        return preds
 
     def generate_data(
         self,
-        df: pl.DataFrame,
+        frame: pl.DataFrame,
         *,
         predict: bool = False,
-        **kwargs,
     ) -> PointsPerPossessionData:
-
-        context_num = self.preprocessors["imputer"].transform(df.select(CONTEXT_NUMERIC_COLUMNS).to_numpy())
-        context_num = self.preprocessors["scaler"].transform(context_num)
-        context_ind = jnp.asarray(df.select(CONTEXT_INDICATOR_COLUMNS).to_numpy())
-        context = jnp.concatenate([context_ind, jnp.asarray(context_num)], axis=1)
-
         return PointsPerPossessionData(
-            context=context,
+            context_shared=frame.select(PPP_SHARED_CONTEXT_COLUMNS).to_jax(),
+            context_relative=frame.select(PPP_RELATIVE_CONTEXT_COLUMNS).to_jax(),
             n_teams=len(self.preprocessors["team_encoder"].classes_),
             n_seasons=len(self.preprocessors["season_encoder"].classes_),
-            # n_coaches=len(self.preprocessors["coach_encoder"].classes_),
-            season=self.preprocessors["season_encoder"].transform(df["season"]),
-            team1=self.preprocessors["team_encoder"].transform(df["team1_id"]),
-            team2=self.preprocessors["team_encoder"].transform(df["team2_id"]),
-            # team1_coach=self.preprocessors["coach_encoder"].transform(df["team1_coach"]),
-            # team2_coach=self.preprocessors["coach_encoder"].transform(df["team2_coach"]),
-            minutes=df["minutes"].to_jax(),
-            team1_home=df["team1_home"].to_jax(),
-            team2_home=df["team2_home"].to_jax(),
-            avg_poss=df["avg_poss"].to_jax() if not predict else None,
-            team1_score=df["team1_score"].to_jax() if not predict else None,
-            team2_score=df["team2_score"].to_jax() if not predict else None,
-            recency_weight=df["recency_weight"].to_jax() if not predict else None,
+            n_coaches=len(self.preprocessors["coach_encoder"].classes_),
+            season=frame["season"].to_jax(),
+            team1=frame["team1_id"].to_jax(),
+            team2=frame["team2_id"].to_jax(),
+            team1_coach=frame["team1_coach"].to_jax(),
+            team2_coach=frame["team2_coach"].to_jax(),
+            minutes=frame["minutes"].to_jax(),
+            team1_home=frame["team1_home"].to_jax(),
+            team2_home=frame["team2_home"].to_jax(),
+            avg_poss=frame["avg_poss"].to_jax() if not predict else None,
+            team1_score=frame["team1_score"].to_jax() if not predict else None,
+            team2_score=frame["team2_score"].to_jax() if not predict else None,
+            recency_weight=frame["recency_weight"].to_jax() if not predict else None,
         )
 
     def infer(self, *, save: bool = True, **kwargs) -> PointsPerPossessionInference:
