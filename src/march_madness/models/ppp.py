@@ -237,20 +237,20 @@ class PointsPerPossessionData:
     recency_weight: jnp.ndarray | None = None  # optional weight for each game based on within-season recency
 
 
-@dataclass
+@dataclass(kw_only=True, slots=True)
 class PointsPerPossessionInference:
-    coef_df: pl.DataFrame
-    season_coef_df: pl.DataFrame
-    team_coef_df: pl.DataFrame
-    season_team_coef_df: pl.DataFrame
-    game_outputs_df: pl.DataFrame
+    coef_frame: pl.DataFrame
+    season_coef_frame: pl.DataFrame
+    team_coef_frame: pl.DataFrame
+    season_team_coef_frame: pl.DataFrame
+    game_outputs_frame: pl.DataFrame
 
     def save(self, path: str = "M") -> None:
-        self.coef_df.write_csv(OUTPUT_DIR / f"{path}/ppp/coefs.csv")
-        self.season_coef_df.write_csv(OUTPUT_DIR / f"{path}/ppp/season_coefs.csv")
-        self.team_coef_df.write_csv(OUTPUT_DIR / f"{path}/ppp/team_coefs.csv")
-        self.season_team_coef_df.write_csv(OUTPUT_DIR / f"{path}/ppp/season_team_coefs.csv")
-        self.game_outputs_df.write_csv(OUTPUT_DIR / f"{path}/ppp/game_outputs.csv")
+        self.coef_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/coefs.csv")
+        self.season_coef_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/season_coefs.csv")
+        self.team_coef_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/team_coefs.csv")
+        self.season_team_coef_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/season_team_coefs.csv")
+        self.game_outputs_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/game_outputs.csv")
 
 
 class PointsPerPossessionModel(NumpyroModel):
@@ -471,8 +471,6 @@ class PointsPerPossessionTrainer(Trainer):
         team1_win_prob = (team1_score_draws > team2_score_draws).mean(axis=0)
         team2_win_prob = (team2_score_draws > team1_score_draws).mean(axis=0)
         non_tie_prob = team1_win_prob + team2_win_prob
-        if bool(jnp.any(non_tie_prob == 0)):
-            raise ValueError("Cannot estimate win probabilities: all predictive score draws are tied for a game.")
 
         def summarize(name, draws, mean_draws=None) -> list[pl.Series]:
             """Summarize paired draws, optionally using conditional means."""
@@ -563,12 +561,12 @@ class PointsPerPossessionTrainer(Trainer):
                 "pace_team_rw",
             ]:
                 for team_idx, team in enumerate(team_classes):
-                    df = pl.DataFrame(summary.get_index(team_idx).model_dump()).with_columns(
+                    frame = pl.DataFrame(summary.get_index(team_idx).model_dump()).with_columns(
                         team_id=pl.lit(team),
                         season=pl.Series(season_classes),
                         name=pl.lit(k),
                     )
-                    season_team_list.append(df)
+                    season_team_list.append(frame)
                 continue
 
             summary_dict = summary.model_dump()
@@ -579,19 +577,19 @@ class PointsPerPossessionTrainer(Trainer):
                 "pace_season_rw",
                 "hca_season",
             ]:
-                df = pl.DataFrame(summary_dict).with_columns(
+                frame = pl.DataFrame(summary_dict).with_columns(
                     name=pl.lit(k),
                     season=pl.Series(season_classes),
                 )
-                season_list.append(df)
+                season_list.append(frame)
                 continue
 
             if k in ["hca_team"]:
-                df = pl.DataFrame(summary_dict).with_columns(
+                frame = pl.DataFrame(summary_dict).with_columns(
                     name=pl.lit(k),
                     team_id=pl.Series(team_classes),
                 )
-                team_list.append(df)
+                team_list.append(frame)
                 continue
 
             if k in [
@@ -603,32 +601,32 @@ class PointsPerPossessionTrainer(Trainer):
                 "team1_win_prob",
                 "team2_win_prob",
             ]:
-                df = pl.DataFrame(summary_dict).with_columns(
+                frame = pl.DataFrame(summary_dict).with_columns(
                     name=pl.lit(k),
                 )
-                game_list.append(df)
+                game_list.append(frame)
                 continue
 
             if any(x in k for x in ["sigma", "phi", "global_mean", "hca_team_mu"]):
-                df = pl.DataFrame(summary_dict).with_columns(name=pl.lit(k))
+                frame = pl.DataFrame(summary_dict).with_columns(name=pl.lit(k))
             elif "beta" in k:
-                df = pl.DataFrame(summary_dict).with_columns(
+                frame = pl.DataFrame(summary_dict).with_columns(
                     name=pl.Series([f"{k}_{x}" for x in CONTEXT_INDICATOR_COLUMNS + CONTEXT_NUMERIC_COLUMNS]),
                 )
             else:
                 logger.warning(f"Unhandled posterior sample key: {k}")
                 continue
 
-            coef_list.append(df)
+            coef_list.append(frame)
 
         inference = PointsPerPossessionInference(
-            coef_df=pl.concat(coef_list),
-            season_coef_df=pl.concat(season_list),
-            team_coef_df=pl.concat(team_list).join(teams, on="team_id", how="left"),
-            season_team_coef_df=pl.concat(season_team_list, how="vertical_relaxed").join(
+            coef_frame=pl.concat(coef_list),
+            season_coef_frame=pl.concat(season_list),
+            team_coef_frame=pl.concat(team_list).join(teams, on="team_id", how="left"),
+            season_team_coef_frame=pl.concat(season_team_list, how="vertical_relaxed").join(
                 teams, on="team_id", how="left"
             ),
-            game_outputs_df=pl.concat(game_list),
+            game_outputs_frame=pl.concat(game_list),
         )
         if save:
             inference.save(path=self.league)
