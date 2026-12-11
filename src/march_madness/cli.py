@@ -4,6 +4,7 @@ from datetime import date
 
 from cyclopts import App
 
+from march_madness.bracket import run_bracket
 from march_madness.elo import run_elo
 from march_madness.geocoding import run_geocode
 from march_madness.loader import DataLoader
@@ -72,8 +73,11 @@ def bracket(
     save: bool = True,
 ) -> None:
     # TODO: clean this up later
-    data_constructor = DataLoader(league=league)
-    data_constructor.create_bracket(season=season, save=save)
+    run_bracket(
+        league=league,
+        season=season,
+        save=save,
+    )
 
 
 @app.command
