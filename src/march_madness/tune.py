@@ -57,6 +57,7 @@ def run_tune(
     study.optimize(
         lambda trial: objective(
             trial,
+            seed=seed,
             league=league,
             frame=frame,
             start_season=start_season,
@@ -90,7 +91,7 @@ def run_tune(
 def generate_train_test_data(
     frame: pl.DataFrame,
     *,
-    start_season: int = 2012,
+    start_season: int = 2010,
 ) -> Generator[TrainTestSplit]:
     """Generate training and validation data for tuning."""
     max_season = frame["season"].max()
@@ -104,13 +105,14 @@ def generate_train_test_data(
             pl.col("is_ncaa_tourney").eq(1),
         )
         if train_frame.is_empty() or test_frame.is_empty():
-            logger.info("Empty train or validation dataframe, skipping this fold.")
+            logger.info("Empty train or test dataframe, skipping this fold.")
             continue
         yield TrainTestSplit(train=train_frame, test=test_frame)
 
 
 def objective(
     trial: optuna.Trial,
+    seed: int,
     league: League,
     frame: pl.DataFrame,
     start_season: int = 2012,
@@ -125,19 +127,20 @@ def objective(
     team2_score_pred: list[float] = []
 
     for train_test_split in generate_train_test_data(frame=frame, start_season=start_season):
-        trainer = PointsPerPossessionTrainer(league=league)
+        trainer = PointsPerPossessionTrainer(league=league, seed=seed)
         trainer.fit(
             frame=train_test_split.train,
             params=params,
         )
-        preds = trainer.predict(frame=train_test_split.test)
+        test_frame = train_test_split.test
+        pred_frame = trainer.predict(frame=test_frame)
 
         # Accumulate actual scores and predicted scores for evaluation
-        team1_score_true.extend(trainer.predict_df["team1_score"].to_list())
-        team2_score_true.extend(trainer.predict_df["team2_score"].to_list())
+        team1_score_true.extend(test_frame["team1_score"].to_list())
+        team2_score_true.extend(test_frame["team2_score"].to_list())
 
-        team1_score_pred.extend(preds["team1_score"].to_list())
-        team2_score_pred.extend(preds["team2_score"].to_list())
+        team1_score_pred.extend(pred_frame["team1_score"].to_list())
+        team2_score_pred.extend(pred_frame["team2_score"].to_list())
 
     # Compute evaluation metric (e.g., mean squared error)
     team1_rmse = root_mean_squared_error(y_true=team1_score_true, y_pred=team1_score_pred)

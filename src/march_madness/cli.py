@@ -43,7 +43,7 @@ def tune(
     league: League = "M",
     seed: int = 42,
     n_trials: int = 100,
-    start_season: int = 2012,
+    start_season: int = 2010,
     study_name: str | None = None,
     load_if_exists: bool = True,
     show_plots: bool = True,
