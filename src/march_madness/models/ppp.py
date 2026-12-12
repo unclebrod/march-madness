@@ -2,14 +2,15 @@
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, ClassVar
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import numpyro
 import numpyro.distributions as dist
 import polars as pl
+from jax import Array
 from jax.nn import softplus
 from optuna.trial import BaseTrial
 from pydantic import BaseModel
@@ -19,9 +20,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from march_madness.encoder import LabelEncoder, SequentialEncoder
-from march_madness.loader import Files
+from march_madness.loader import DataLoader, Files
 from march_madness.models.numpyro_model import NumpyroModel
-from march_madness.settings import OUTPUT_DIR
 from march_madness.trainer import Trainer
 
 logger = logging.getLogger(__name__)
@@ -184,33 +184,46 @@ def make_ppp_pipeline(*, season_padding: int = 1) -> Pipeline:
 
 
 class SummaryStats(BaseModel):
-    mean: list[float] | list[list[float]]
-    std: list[float] | list[list[float]]
-    percentile_025: list[float] | list[list[float]]
-    percentile_500: list[float] | list[list[float]]
-    percentile_975: list[float] | list[list[float]]
+    """Flat posterior summaries, ordered by the site's non-draw dimensions."""
 
-    def get_index(self, index: int) -> "SummaryStats":
-        """Get summary statistics for a specific index."""
-        return SummaryStats(
-            mean=self.mean[index],
-            std=self.std[index],
-            percentile_025=self.percentile_025[index],
-            percentile_500=self.percentile_500[index],
-            percentile_975=self.percentile_975[index],
-        )
+    mean: list[float]
+    std: list[float]
+    percentile_0025: list[float]
+    percentile_0500: list[float]
+    percentile_0975: list[float]
 
 
-def summarize_samples(site_samples: dict[str, Any]) -> SummaryStats:
-    """Generates summary statistics for the samples for 0/1-dimensional sites."""
-    if np.ndim(site_samples) == 1:
-        site_samples = site_samples.reshape(-1, 1)  # Ensure arr is 2D for quantile calculation
+def summarize_samples(site_samples: Array) -> SummaryStats:
+    """Summarize draws of a scalar, vector, or higher-dimensional site.
+
+    Parameters
+    ----------
+    site_samples : Array
+        Values with a nonempty leading draw axis. Remaining dimensions are
+        flattened in row-major order for alignment with report labels.
+
+    Returns
+    -------
+    SummaryStats
+        Means, population standard deviations, and linearly interpolated
+        2.5th, 50th, and 97.5th percentiles.
+
+    Raises
+    ------
+    ValueError
+        If the input has no draws or no values per draw.
+    """
+    values = jnp.asarray(site_samples)
+    if values.ndim == 0 or values.shape[0] == 0 or values.size == 0:
+        raise ValueError("Posterior summaries require a nonempty leading draw axis.")
+    values = values.reshape(values.shape[0], -1)
+    lower, median, upper = jnp.quantile(values, jnp.array([0.025, 0.5, 0.975]), axis=0)
     return SummaryStats(
-        mean=np.mean(site_samples, axis=0).tolist(),
-        std=np.std(site_samples, axis=0).tolist(),
-        percentile_025=np.percentile(site_samples, 2.5, axis=0).tolist(),
-        percentile_500=np.percentile(site_samples, 50, axis=0).tolist(),
-        percentile_975=np.percentile(site_samples, 97.5, axis=0).tolist(),
+        mean=values.mean(axis=0).tolist(),
+        std=values.std(axis=0, ddof=0).tolist(),
+        percentile_0025=lower.tolist(),
+        percentile_0500=median.tolist(),
+        percentile_0975=upper.tolist(),
     )
 
 
@@ -239,18 +252,34 @@ class PointsPerPossessionData:
 
 @dataclass(kw_only=True, slots=True)
 class PointsPerPossessionInference:
+    """Posterior reports grouped by parameter dimensions and fitting games."""
+
     coef_frame: pl.DataFrame
     season_coef_frame: pl.DataFrame
     team_coef_frame: pl.DataFrame
     season_team_coef_frame: pl.DataFrame
     game_outputs_frame: pl.DataFrame
 
-    def save(self, path: str = "M") -> None:
-        self.coef_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/coefs.csv")
-        self.season_coef_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/season_coefs.csv")
-        self.team_coef_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/team_coefs.csv")
-        self.season_team_coef_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/season_team_coefs.csv")
-        self.game_outputs_frame.write_csv(OUTPUT_DIR / f"{path}/ppp/game_outputs.csv")
+    def save(self, directory: str | Path) -> None:
+        """Write the five report frames as CSV files.
+
+        Parameters
+        ----------
+        directory : str or Path
+            Destination directory, created if missing. Existing report files
+            are overwritten.
+        """
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        reports = {
+            "coefs.csv": self.coef_frame,
+            "season_coefs.csv": self.season_coef_frame,
+            "team_coefs.csv": self.team_coef_frame,
+            "season_team_coefs.csv": self.season_team_coef_frame,
+            "game_outputs.csv": self.game_outputs_frame,
+        }
+        for filename, report in reports.items():
+            report.write_csv(directory / filename)
 
 
 class PointsPerPossessionModel(NumpyroModel):
@@ -421,6 +450,7 @@ class PointsPerPossessionTrainer(Trainer):
     def __init__(self, seed: int = 42, **kwargs) -> None:
         self.model = PointsPerPossessionModel()
         self.seed = seed
+        self.fit_frame_: pl.DataFrame | None = None
         super().__init__(pipeline=make_ppp_pipeline(), **kwargs)
 
     def fit(
@@ -441,6 +471,7 @@ class PointsPerPossessionTrainer(Trainer):
             model_kwargs=self.params,
             **kwargs,
         )
+        self.fit_frame_ = observation_frame.clone()
 
     def predict(self, frame: pl.DataFrame, **kwargs) -> pl.DataFrame:
         """Return point forecasts and interval summaries, with one row per game.
@@ -478,7 +509,7 @@ class PointsPerPossessionTrainer(Trainer):
             lower, median, upper = jnp.quantile(draws, jnp.array([0.025, 0.5, 0.975]), axis=0)
             return [
                 pl.Series(f"{name}_{suffix}", values.tolist())
-                for suffix, values in (("mean", mean), ("median", median), ("0025", lower), ("0975", upper))
+                for suffix, values in (("mean", mean), ("0500", median), ("0025", lower), ("0975", upper))
             ]
 
         summaries = [
@@ -531,103 +562,252 @@ class PointsPerPossessionTrainer(Trainer):
             recency_weight=observation_frame["recency_weight"].to_jax() if observation_frame is not None else None,
         )
 
-    def infer(self, *, save: bool = True, **kwargs) -> PointsPerPossessionInference:
-        """Run inference on the trained model."""
-        coef_list: list[pl.DataFrame] = []
-        season_list: list[pl.DataFrame] = []
-        team_list: list[pl.DataFrame] = []
-        season_team_list: list[pl.DataFrame] = []
-        game_list: list[pl.DataFrame] = []
+    def infer(self) -> PointsPerPossessionInference:
+        """Summarize posterior parameters, latent ratings, and fitting games.
 
-        season_classes = self.preprocessors["season_encoder"].classes_
-        team_classes = self.preprocessors["team_encoder"].classes_
+        Returns
+        -------
+        PointsPerPossessionInference
+            Long-format reports with means, standard deviations, and credible
+            intervals. Derived ratings remain on the latent predictor scale;
+            game intervals describe expected values, not realized outcomes.
 
-        teams_select = [
-            pl.col("TeamID").alias("team_id"),
-            pl.col("TeamName").alias("team_name"),
-        ]
-        if self.league == "M":
-            teams_select += [
-                pl.col("FirstD1Season").alias("first_d1_season"),
-                pl.col("LastD1Season").alias("last_d1_season"),
-            ]
-        teams = self.data_loader.read(Files.teams).select(teams_select)
+        Raises
+        ------
+        RuntimeError
+            If posterior draws, fitted encoders, or the fitting frame are absent,
+            or required deterministic sites were not retained by the guide.
+        ValueError
+            If posterior dimensions do not match the encoders or fitting frame.
 
-        for k, v in self.model.samples.items():
-            summary = summarize_samples(v)
-            if k in [
-                "defense_team_rw",
-                "offense_team_rw",
-                "pace_team_rw",
-            ]:
-                for team_idx, team in enumerate(team_classes):
-                    frame = pl.DataFrame(summary.get_index(team_idx).model_dump()).with_columns(
-                        team_id=pl.lit(team),
-                        season=pl.Series(season_classes),
-                        name=pl.lit(k),
+        Notes
+        -----
+        No inference is rerun and no files are written. Unknown-team rows and
+        padded seasons are retained, including in the model's centering formulas.
+        """
+        posterior = self.model.posterior
+        if posterior is None:
+            raise RuntimeError("Fit the model before requesting inference reports.")
+        if self.fit_frame_ is None:
+            raise RuntimeError("Inference reports require the original filtered fitting frame; fit the trainer first.")
+        if not hasattr(self.pipeline, "named_transformers_"):
+            raise RuntimeError("Inference reports require fitted team and season encoders.")
+        encoders = self.pipeline.named_transformers_
+        if any(name not in encoders or not hasattr(encoders[name], "encoding_") for name in ("teams", "season")):
+            raise RuntimeError("Inference reports require fitted team and season encoders.")
+        team_ids = encoders["teams"].classes_
+        seasons = encoders["season"].classes_
+        n_teams, n_seasons = len(team_ids), len(seasons)
+        fit_frame = self.fit_frame_
+        samples = posterior.samples
+
+        coefficient_sites = {
+            "beta_ppp_shared": ("ppp", PPP_SHARED_CONTEXT_COLUMNS),
+            "beta_ppp_relative": ("ppp", PPP_RELATIVE_CONTEXT_COLUMNS),
+            "beta_pace": ("pace", PPP_SHARED_CONTEXT_COLUMNS),
+        }
+        scalar_sites = {
+            "offense_global_mean": "offense",
+            "defense_global_mean": "defense",
+            "pace_global_mean": "pace",
+            "sigma_offense_season": "offense",
+            "sigma_defense_season": "defense",
+            "sigma_pace_season": "pace",
+            "sigma_offense_team": "offense",
+            "sigma_defense_team": "defense",
+            "sigma_pace_team": "pace",
+            "hca_team_mu": "home_advantage",
+            "phi_score": "score",
+        }
+        game_sites = {
+            "team1_ppp": ("team1_ppp", "ppp"),
+            "team2_ppp": ("team2_ppp", "ppp"),
+            "pace": ("pace", "pace"),
+            "team1_score_mean": ("team1_score", "score"),
+            "team2_score_mean": ("team2_score", "score"),
+            "possessions_mean": ("possessions", "pace"),
+        }
+        missing_game_sites = sorted(game_sites.keys() - samples.keys())
+        if missing_game_sites:
+            raise RuntimeError(
+                "The guide did not retain required deterministic game sites: "
+                + ", ".join(missing_game_sites)
+                + ". Refit with a guide that retains these sites."
+            )
+        required_sites = set(coefficient_sites) | set(scalar_sites) | {"hca_team"} | set(game_sites)
+        for component in ("offense", "defense", "pace"):
+            required_sites.update((f"{component}_season_rw", f"{component}_team_rw"))
+        missing_sites = sorted(required_sites - samples.keys())
+        if missing_sites:
+            raise ValueError("Missing posterior parameter sites: " + ", ".join(missing_sites))
+        n_draws = jnp.asarray(samples["phi_score"]).shape
+        if len(n_draws) != 1 or n_draws[0] == 0:
+            raise ValueError("phi_score must have shape (draws,) with at least one draw.")
+        n_draws = n_draws[0]
+
+        def checked_values(site: str, shape: tuple[int, ...]) -> Array:
+            values = jnp.asarray(samples[site])
+            expected = (n_draws, *shape)
+            if values.shape != expected:
+                raise ValueError(f"Posterior site {site!r} has shape {values.shape}; expected {expected}.")
+            return values
+
+        def summary_frame(
+            values: Array,
+            *,
+            name: str,
+            site: str,
+            component: str,
+            kind: str,
+            labels: pl.DataFrame | None = None,
+        ) -> pl.DataFrame:
+            statistics = pl.DataFrame(summarize_samples(values).model_dump())
+            if labels is not None:
+                if labels.height != statistics.height:
+                    raise ValueError(f"Label dimensions do not match posterior values for {name!r}.")
+                statistics = labels.hstack(statistics)
+            if "name" not in statistics.columns:
+                statistics = statistics.with_columns(name=pl.lit(name))
+            return statistics.with_columns(
+                site=pl.lit(site),
+                component=pl.lit(component),
+                kind=pl.lit(kind),
+            )
+
+        season_labels = pl.DataFrame({"season": seasons}, schema={"season": pl.Int64})
+        team_labels = pl.DataFrame({"team_id": team_ids}, schema={"team_id": pl.Int64})
+        team_season_labels = team_labels.join(season_labels, how="cross")
+        metadata_columns = ["ID", "season", "day_num", "date", "team1_id", "team1_name", "team2_id", "team2_name"]
+        game_labels = fit_frame.select([column for column in metadata_columns if column in fit_frame.columns])
+        if "ID" not in game_labels.columns:
+            raise ValueError("The retained fitting frame must include ID to identify game summaries.")
+
+        coefficients = []
+        for site, component in scalar_sites.items():
+            coefficients.append(
+                summary_frame(
+                    checked_values(site, ()),
+                    name=site,
+                    site=site,
+                    component=component,
+                    kind="global_parameter",
+                )
+            )
+        for site, (component, columns) in coefficient_sites.items():
+            labels = pl.DataFrame({"name": [f"{site}_{column}" for column in columns], "feature": columns})
+            coefficients.append(
+                summary_frame(
+                    checked_values(site, (len(columns),)),
+                    name=site,
+                    site=site,
+                    component=component,
+                    kind="coefficient",
+                    labels=labels,
+                )
+            )
+
+        season_reports = []
+        team_season_reports = []
+        for component in ("offense", "defense", "pace"):
+            season_site = f"{component}_season_rw"
+            team_site = f"{component}_team_rw"
+            season_walk = checked_values(season_site, (n_seasons,))
+            team_walk = checked_values(team_site, (n_teams, n_seasons))
+            # Center each draw exactly as model() does, including unknown teams
+            # and padded seasons. Summarizing first would give wrong intervals.
+            season_mean = (
+                checked_values(f"{component}_global_mean", ())[:, None]
+                + season_walk
+                - season_walk.mean(axis=1, keepdims=True)
+            )
+            team_delta = team_walk - team_walk.mean(axis=1, keepdims=True)
+            rating = season_mean[:, None, :] + team_delta
+            for name, values, kind in (
+                (season_site, season_walk, "raw"),
+                (f"{component}_season_mean", season_mean, "combined"),
+            ):
+                season_reports.append(
+                    summary_frame(
+                        values,
+                        name=name,
+                        site=season_site,
+                        component=component,
+                        kind=kind,
+                        labels=season_labels,
                     )
-                    season_team_list.append(frame)
-                continue
-
-            summary_dict = summary.model_dump()
-
-            if k in [
-                "defense_season_rw",
-                "offense_season_rw",
-                "pace_season_rw",
-                "hca_season",
-            ]:
-                frame = pl.DataFrame(summary_dict).with_columns(
-                    name=pl.lit(k),
-                    season=pl.Series(season_classes),
                 )
-                season_list.append(frame)
-                continue
-
-            if k in ["hca_team"]:
-                frame = pl.DataFrame(summary_dict).with_columns(
-                    name=pl.lit(k),
-                    team_id=pl.Series(team_classes),
+            for name, values, kind in (
+                (team_site, team_walk, "raw"),
+                (f"{component}_team_delta", team_delta, "centered"),
+                (f"{component}_rating", rating, "combined"),
+            ):
+                team_season_reports.append(
+                    summary_frame(
+                        values,
+                        name=name,
+                        site=team_site,
+                        component=component,
+                        kind=kind,
+                        labels=team_season_labels,
+                    )
                 )
-                team_list.append(frame)
-                continue
 
-            if k in [
-                "team1_ppp",
-                "team2_ppp",
-                "pace",
-                "spread",
-                "total",
-                "team1_win_prob",
-                "team2_win_prob",
-            ]:
-                frame = pl.DataFrame(summary_dict).with_columns(
-                    name=pl.lit(k),
-                )
-                game_list.append(frame)
-                continue
-
-            if any(x in k for x in ["sigma", "phi", "global_mean", "hca_team_mu"]):
-                frame = pl.DataFrame(summary_dict).with_columns(name=pl.lit(k))
-            elif "beta" in k:
-                frame = pl.DataFrame(summary_dict).with_columns(
-                    name=pl.Series([f"{k}_{x}" for x in CONTEXT_INDICATOR_COLUMNS + CONTEXT_NUMERIC_COLUMNS]),
-                )
-            else:
-                logger.warning(f"Unhandled posterior sample key: {k}")
-                continue
-
-            coef_list.append(frame)
-
-        inference = PointsPerPossessionInference(
-            coef_frame=pl.concat(coef_list),
-            season_coef_frame=pl.concat(season_list),
-            team_coef_frame=pl.concat(team_list).join(teams, on="team_id", how="left"),
-            season_team_coef_frame=pl.concat(season_team_list, how="vertical_relaxed").join(
-                teams, on="team_id", how="left"
-            ),
-            game_outputs_frame=pl.concat(game_list),
+        team_report = summary_frame(
+            checked_values("hca_team", (n_teams,)),
+            name="hca_team",
+            site="hca_team",
+            component="home_advantage",
+            kind="raw",
+            labels=team_labels,
         )
-        if save:
-            inference.save(path=self.league)
-        return inference
+        lookup = DataLoader(league=self.league).read(Files.teams)
+        lookup_columns = {
+            "TeamID": "team_id",
+            "TeamName": "team_name",
+            "FirstD1Season": "first_d1_season",
+            "LastD1Season": "last_d1_season",
+        }
+        teams = lookup.select([column for column in lookup_columns if column in lookup.columns]).rename(
+            lookup_columns, strict=False
+        )
+        if not {"team_id", "team_name"} <= set(teams.columns):
+            raise ValueError("Team metadata must include TeamID and TeamName.")
+
+        game_reports = []
+        for site, (name, component) in game_sites.items():
+            game_reports.append(
+                summary_frame(
+                    checked_values(site, (fit_frame.height,)),
+                    name=name,
+                    site=site,
+                    component=component,
+                    kind="expected_value",
+                    labels=game_labels,
+                )
+            )
+        for name, values in (
+            ("spread", samples["team1_score_mean"] - samples["team2_score_mean"]),
+            ("total", samples["team1_score_mean"] + samples["team2_score_mean"]),
+        ):
+            game_reports.append(
+                summary_frame(
+                    values,
+                    name=name,
+                    site="team1_score_mean,team2_score_mean",
+                    component="score",
+                    kind="expected_value",
+                    labels=game_labels,
+                )
+            )
+        for site in sorted(samples.keys() - required_sites):
+            logger.warning("Unhandled posterior sample site: %s", site)
+
+        return PointsPerPossessionInference(
+            coef_frame=pl.concat(coefficients, how="diagonal_relaxed"),
+            season_coef_frame=pl.concat(season_reports, how="vertical"),
+            team_coef_frame=team_report.join(teams, on="team_id", how="left", validate="m:1"),
+            season_team_coef_frame=pl.concat(team_season_reports, how="vertical").join(
+                teams, on="team_id", how="left", validate="m:1"
+            ),
+            game_outputs_frame=pl.concat(game_reports, how="vertical"),
+        )

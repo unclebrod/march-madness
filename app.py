@@ -486,20 +486,20 @@ def _(alt, mo, pl):
     def create_team_season_rating_plot(df: pl.DataFrame, season: int, rating: str, teams: list[str]):
         season_team_df = df.filter(
             pl.col("season").eq(season), pl.col("name").eq(rating), pl.col("team_name").is_in(teams)
-        ).sort("percentile_500", descending=True)
+        ).sort("percentile_0500", descending=True)
         tooltip = [
             "name",
-            "percentile_025",
-            "percentile_500",
-            "percentile_975",
+            "percentile_0025",
+            "percentile_0500",
+            "percentile_0975",
         ]
         bar = (
             alt.Chart(season_team_df)
             .mark_errorbar()
             .encode(
-                alt.X("percentile_025:Q").title("Value"),
-                alt.X2("percentile_975:Q"),
-                alt.Y("team_name:N", sort=alt.EncodingSortField(field="-percentile_500")).title("Team Name"),
+                alt.X("percentile_0025:Q").title("Value"),
+                alt.X2("percentile_0975:Q"),
+                alt.Y("team_name:N", sort=alt.EncodingSortField(field="-percentile_0500")).title("Team Name"),
                 tooltip=tooltip,
             )
         )
@@ -510,8 +510,8 @@ def _(alt, mo, pl):
                 color="black",
             )
             .encode(
-                alt.X("percentile_500:Q"),
-                alt.Y("team_name:N", sort=alt.EncodingSortField(field="-percentile_500")),
+                alt.X("percentile_0500:Q"),
+                alt.Y("team_name:N", sort=alt.EncodingSortField(field="-percentile_0500")),
                 tooltip=tooltip,
             )
         )
@@ -577,11 +577,11 @@ def _(alt, mo, pl):
         comp_df = (
             base_df.filter(pl.col("name").eq(x))
             .select(
-                pl.col("percentile_500").alias(x),
+                pl.col("percentile_0500").alias(x),
                 pl.col("team_name"),
             )
             .join(
-                base_df.filter(pl.col("name").eq(y)).select(pl.col("percentile_500").alias(y), pl.col("team_name")),
+                base_df.filter(pl.col("name").eq(y)).select(pl.col("percentile_0500").alias(y), pl.col("team_name")),
                 on="team_name",
                 how="inner",
             )
@@ -683,7 +683,7 @@ def _(mo):
 
 @app.cell
 def _(output_dir, pl):
-    coef_df = pl.read_csv(str(output_dir / "coefs.csv")).sort("percentile_500", descending=True)
+    coef_df = pl.read_csv(str(output_dir / "coefs.csv")).sort("percentile_0500", descending=True)
     return (coef_df,)
 
 
@@ -706,17 +706,17 @@ def _(alt, mo, pl):
         selected_coef_df = df.filter(pl.col("name").is_in(selected_coefs))
         tooltip = [
             "name",
-            "percentile_025",
-            "percentile_500",
-            "percentile_975",
+            "percentile_0025",
+            "percentile_0500",
+            "percentile_0975",
         ]
         bar = (
             alt.Chart(selected_coef_df)
             .mark_errorbar()
             .encode(
-                alt.X("percentile_025:Q").title("Value"),
-                alt.X2("percentile_975:Q"),
-                alt.Y("name:N", sort=alt.EncodingSortField(field="-percentile_500")).title("Coefficient"),
+                alt.X("percentile_0025:Q").title("Value"),
+                alt.X2("percentile_0975:Q"),
+                alt.Y("name:N", sort=alt.EncodingSortField(field="-percentile_0500")).title("Coefficient"),
                 tooltip=tooltip,
             )
         )
@@ -727,8 +727,8 @@ def _(alt, mo, pl):
                 color="black",
             )
             .encode(
-                alt.X("percentile_500:Q").title("Value"),
-                alt.Y("name:N", sort=alt.EncodingSortField(field="-percentile_500")).title("Coefficient"),
+                alt.X("percentile_0500:Q").title("Value"),
+                alt.Y("name:N", sort=alt.EncodingSortField(field="-percentile_0500")).title("Coefficient"),
                 tooltip=tooltip,
             )
         )
