@@ -7,10 +7,9 @@ from cyclopts import App
 from march_madness.bracket import run_bracket
 from march_madness.elo import run_elo
 from march_madness.geocoding import run_geocode
-from march_madness.loader import DataLoader
 from march_madness.odds import run_odds
 from march_madness.predict import run_predict
-from march_madness.tuner import Tuner
+from march_madness.tune import run_tune
 from march_madness.types import EspnLeague, League
 
 app = App()
@@ -40,36 +39,31 @@ def predict(
 
 @app.command
 def tune(
+    *,
     league: League = "M",
-    model: str = "ppp",
-    inference: str = "svi",
-    num_samples: int = 1_000,
-    # mcmc_params: McmcParams | None = None,
-    # svi_params: SviParams | None = None,
-    n_trials: int = 50,
+    seed: int = 42,
+    n_trials: int = 100,
+    start_season: int = 2012,
+    study_name: str | None = None,
+    load_if_exists: bool = True,
+    show_plots: bool = True,
 ) -> None:
-    data_constructor = DataLoader(league=league)
-    df = data_constructor.load_game_team_box_scores()
-    trainer_cls = TRAINER_MAP[model]
-    tuner = Tuner(
-        df=df,
-        trainer_cls=trainer_cls,
+    run_tune(
         league=league,
-    )
-    tuner.tune(
-        inference=inference,
-        num_samples=num_samples,
+        seed=seed,
         n_trials=n_trials,
-        # mcmc_params=mcmc_params,
-        # svi_params=svi_params,
+        start_season=start_season,
+        study_name=study_name,
+        load_if_exists=load_if_exists,
+        show_plots=show_plots,
     )
 
 
 @app.command
 def bracket(
+    *,
     season: int | None = None,
     league: League = "M",
-    *,
     save: bool = True,
 ) -> None:
     # TODO: clean this up later
@@ -87,6 +81,7 @@ def geocode() -> None:
 
 @app.command
 def odds(
+    *,
     league: EspnLeague = "mens-college-basketball",
     start_date: date = date(year=2026, month=3, day=19),
     end_date: date = date(year=2026, month=3, day=20),
@@ -100,8 +95,8 @@ def odds(
 
 @app.command
 def elo(
-    league: League = "M",
     *,
+    league: League = "M",
     tune: bool = True,
     n_trials: int = 100,
     starting_rating: int = 0,
