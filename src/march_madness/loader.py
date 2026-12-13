@@ -1,5 +1,4 @@
 import logging
-import math
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -198,18 +197,20 @@ def derive_rest_days(frame: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def derive_recency_weight(
-    frame: pl.DataFrame,
-    *,
-    half_life_days: float = 60.0,
-) -> pl.DataFrame:
-    """Calculate within-season likelihood weights using exponential decay."""
-    if not 0 < half_life_days < float("inf"):
-        raise ValueError("`half_life_days` must be finite and positive.")
+def derive_recency_age_days(frame: pl.DataFrame) -> pl.DataFrame:
+    """Calculate game ages relative to each season's latest training observation.
 
-    age_days = pl.col("days_into_season").max().over("season") - pl.col("days_into_season")
+    Parameters
+    ----------
+    frame : pl.DataFrame
+        Filtered training observations containing season and days_into_season.
 
-    return frame.with_columns(recency_weight=(-age_days * (math.log(2) / half_life_days)).exp())
+    Returns
+    -------
+    pl.DataFrame
+        Input rows with age_days added, preserving their order.
+    """
+    return frame.with_columns(age_days=pl.col("days_into_season").max().over("season") - pl.col("days_into_season"))
 
 
 def build_team_game_box_scores(frame: pl.DataFrame) -> pl.DataFrame:

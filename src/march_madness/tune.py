@@ -70,7 +70,6 @@ def run_tune(
     best_params = dict(best_trial.params)
 
     with Path(study_dir / "best_params.json").open("w", encoding="utf-8") as f:
-        # TODO: need logic somewhere to make sure half_life_days is separated correctly
         json.dump(best_params, f, indent=4)
 
     if show_plots:
@@ -120,7 +119,6 @@ def objective(
 ) -> float:
 
     params = get_ppp_optuna_params(trial)
-    half_life_days = trial.suggest_float("half_life_days", 1.0, 180.0)
 
     team1_score_true: list[float] = []
     team2_score_true: list[float] = []
@@ -136,7 +134,6 @@ def objective(
         )
         trainer.fit(
             frame=train_test_split.train,
-            half_life_days=half_life_days,
         )
         test_frame = train_test_split.test
         pred_frame = trainer.predict(frame=test_frame)
@@ -148,8 +145,8 @@ def objective(
         team1_score_pred.extend(pred_frame["team1_score_mean"].to_list())
         team2_score_pred.extend(pred_frame["team2_score_mean"].to_list())
 
-    # Compute evaluation metric (e.g., mean squared error)
-    team1_rmse = root_mean_squared_error(y_true=team1_score_true, y_pred=team1_score_pred)
-    team2_rmse = root_mean_squared_error(y_true=team2_score_true, y_pred=team2_score_pred)
-
-    return (team1_rmse + team2_rmse) / 2
+    # Pool both teams so each score contributes equally, regardless of team labels.
+    return root_mean_squared_error(
+        y_true=team1_score_true + team2_score_true,
+        y_pred=team1_score_pred + team2_score_pred,
+    )

@@ -1,6 +1,7 @@
 """Points per possession probabilistic model."""
 
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -20,9 +21,10 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from march_madness.encoder import LabelEncoder, SequentialEncoder
-from march_madness.loader import DataLoader, Files, derive_recency_weight
+from march_madness.loader import DataLoader, Files, derive_recency_age_days
 from march_madness.models.numpyro_model import NumpyroModel
 from march_madness.trainer import Trainer
+from march_madness.types import League
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +75,7 @@ PPP_RELATIVE_CONTEXT_COLUMNS = [
     "log_elevation_change_diff",
 ]
 
-# Inputs shared by training and prediction; observations, recency weights,
+# Inputs shared by training and prediction; observations, recency ages,
 # and reporting metadata stay outside the preprocessor.
 PPP_FEATURE_COLUMNS = [
     *PPP_NUMERIC_UNSCALED_COLUMNS,
@@ -109,6 +111,7 @@ def filter_ppp_frame(frame: pl.DataFrame) -> pl.DataFrame:
 
 def get_ppp_optuna_params(trial: BaseTrial) -> dict[str, Any]:
     return {
+        "half_life_days": trial.suggest_float("half_life_days", 1.0, 180.0),
         "beta_ppp_shared_std": trial.suggest_float("beta_ppp_shared_std", 0.01, 0.5),
         "beta_ppp_relative_std": trial.suggest_float("beta_ppp_relative_std", 0.01, 0.5),
         "beta_pace_std": trial.suggest_float("beta_pace_std", 0.01, 0.5),
@@ -248,7 +251,7 @@ class PointsPerPossessionData:
     team1_score: jnp.ndarray | None  # team1's score
     team2_score: jnp.ndarray | None  # team2's score
 
-    recency_weight: jnp.ndarray | None = None  # optional weight for each game based on within-season recency
+    age_days: jnp.ndarray | None = None  # age relative to the latest training game within each season
 
 
 @dataclass(kw_only=True, slots=True)
@@ -305,7 +308,16 @@ class PointsPerPossessionModel(NumpyroModel):
         hca_team_mu_std: float = 0.01,
         hca_team_std: float = 0.02,
         phi_score_rate: float = 0.05,
+        half_life_days: float | None = None,
     ) -> None:
+
+        if half_life_days is not None and not (math.isfinite(half_life_days) and half_life_days > 0):
+            raise ValueError("`half_life_days` must be finite and positive.")
+
+        scale = 1.0
+        if half_life_days is not None and data.age_days is not None:
+            weights = jnp.exp2(-data.age_days / half_life_days)
+            scale = jnp.maximum(weights, jnp.finfo(weights.dtype).tiny)
 
         # ---- Fixed effects matrices ----
         n_games = data.context_shared.shape[0]
@@ -422,7 +434,7 @@ class PointsPerPossessionModel(NumpyroModel):
         phi_score = numpyro.sample("phi_score", dist.Exponential(phi_score_rate))
 
         with numpyro.plate("games", size=n_games):
-            with numpyro.handlers.scale(scale=data.recency_weight):
+            with numpyro.handlers.scale(scale=scale):
                 numpyro.sample("possessions", dist.Poisson(possessions), obs=data.avg_poss)
                 numpyro.sample("team1_score", dist.NegativeBinomial2(team1_score, phi_score), obs=data.team1_score)
                 numpyro.sample("team2_score", dist.NegativeBinomial2(team2_score, phi_score), obs=data.team2_score)
@@ -441,23 +453,30 @@ class PointsPerPossessionTrainer(Trainer):
 
     model_name: ClassVar[str] = "ppp"
 
-    def __init__(self, seed: int = 42, season_padding: int = 0, **kwargs) -> None:
+    def __init__(
+        self,
+        league: League = "M",
+        seed: int = 42,
+        season_padding: int = 0,
+        study_name: str | None = None,
+        **kwargs,
+    ) -> None:
         self.model = PointsPerPossessionModel()
         self.seed = seed
         self.fit_frame_: pl.DataFrame | None = None
         super().__init__(
+            league=league,
             pipeline=make_ppp_pipeline(season_padding=season_padding),
-            study_name=PPP_BEST_PARAMS_STUDY_NAME,
+            study_name=study_name if study_name is not None else f"ppp_{league}_{PPP_BEST_PARAMS_STUDY_NAME}",
             **kwargs,
         )
 
     def fit(
         self,
         frame: pl.DataFrame,
-        half_life_days: float = 60.0,
         **kwargs,
     ) -> None:
-        observation_frame = frame.pipe(filter_ppp_frame).pipe(derive_recency_weight, half_life_days=half_life_days)
+        observation_frame = frame.pipe(filter_ppp_frame).pipe(derive_recency_age_days)
         feature_frame = self.pipeline.fit_transform(observation_frame.select(PPP_FEATURE_COLUMNS))
         data = self.generate_data(
             feature_frame=feature_frame,
@@ -558,7 +577,7 @@ class PointsPerPossessionTrainer(Trainer):
             avg_poss=observation_frame["avg_poss"].to_jax() if observation_frame is not None else None,
             team1_score=observation_frame["team1_score"].to_jax() if observation_frame is not None else None,
             team2_score=observation_frame["team2_score"].to_jax() if observation_frame is not None else None,
-            recency_weight=observation_frame["recency_weight"].to_jax() if observation_frame is not None else None,
+            age_days=observation_frame["age_days"].to_jax() if observation_frame is not None else None,
         )
 
     def infer(self) -> PointsPerPossessionInference:
