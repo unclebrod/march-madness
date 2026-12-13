@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 class TrainTestSplit:
     train: pl.DataFrame
     test: pl.DataFrame
+    season: int
 
 
 def run_tune(
@@ -72,6 +73,20 @@ def run_tune(
     with Path(study_dir / "best_params.json").open("w", encoding="utf-8") as f:
         json.dump(best_params, f, indent=4)
 
+    season_results = pl.DataFrame(
+        [
+            {
+                "trial": trial.number,
+                "season": int(key.removeprefix("season_")),
+                **result,
+            }
+            for trial in study.trials
+            for key, result in trial.user_attrs.items()
+            if key.startswith("season_")
+        ]
+    )
+    season_results.write_csv(study_dir / "season_results.csv")
+
     if show_plots:
         # Objective value over successive trials
         vis.plot_optimization_history(study).show()
@@ -107,7 +122,11 @@ def generate_train_test_data(
         if train_frame.is_empty() or test_frame.is_empty():
             logger.info("Empty train or test dataframe, skipping this fold.")
             continue
-        yield TrainTestSplit(train=train_frame, test=test_frame)
+        yield TrainTestSplit(
+            train=train_frame,
+            test=test_frame,
+            season=season,
+        )
 
 
 def objective(
@@ -144,6 +163,27 @@ def objective(
 
         team1_score_pred.extend(pred_frame["team1_score_mean"].to_list())
         team2_score_pred.extend(pred_frame["team2_score_mean"].to_list())
+
+        # Also keep track of the RMSE for each season individually
+        season_rmse = float(
+            root_mean_squared_error(
+                y_true=(
+                    test_frame["team1_score"].to_list()
+                    + test_frame["team2_score"].to_list()
+                ),
+                y_pred=(
+                    pred_frame["team1_score_mean"].to_list()
+                    + pred_frame["team2_score_mean"].to_list()
+                ),
+            )
+        )
+        trial.set_user_attr(
+            f"season_{train_test_split.season}",
+            {
+                "score_rmse": season_rmse,
+                "n_games": test_frame.height,
+            },
+        )
 
     # Pool both teams so each score contributes equally, regardless of team labels.
     return root_mean_squared_error(

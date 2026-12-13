@@ -44,8 +44,10 @@ def run_predict(
             num_steps=num_steps,
             progress_bar=progress_bar,
         )
-        # TODO:
-        # trainer.infer(save=save)
+        inference = trainer.infer()
+
+        if save:
+            inference.save(trainer.path)
 
         pred_frame = trainer.predict(frame=test_frame)
         pred_frame_list.append(pred_frame)
@@ -59,13 +61,15 @@ def run_predict(
 
     if save:
         submission_suffix = f"_{suffix}" if suffix else ""
+
         # This format is the "regular" format for the Kaggle competition
         submission_frame.select(
             pl.col("ID"),
-            pl.col("team1_win_prob").alias("Pred"),
+            pl.col("team1_win_prob_mean").alias("Pred"),
         ).write_csv(OUTPUT_DIR / f"final_submission{submission_suffix}.csv")
+
         # This format is for the alternative competition using the spread as the prediction
         submission_frame.select(
             pl.col("ID"),
-            (pl.col("spread") * -1).alias("Pred"),
+            (pl.col("spread_mean") * -1).alias("Pred"),
         ).write_csv(OUTPUT_DIR / f"final_submission_spread{submission_suffix}.csv")
