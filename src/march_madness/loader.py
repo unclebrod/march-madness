@@ -1,4 +1,5 @@
 import logging
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 pd.set_option("future.no_silent_downcasting", True)  # noqa
 
-RECENCY_PADDING = 40
 EARTH_RADIUS_MILES = 3959.0
 
 GAME_RENAMER = {
@@ -196,6 +196,20 @@ def derive_rest_days(frame: pl.DataFrame) -> pl.DataFrame:
         .drop("days_into_season", *[f"days_rest_{x}" for x in range(1, 4)])
         .sort(["ID"])
     )
+
+
+def derive_recency_weight(
+    frame: pl.DataFrame,
+    *,
+    half_life_days: float = 60.0,
+) -> pl.DataFrame:
+    """Calculate within-season likelihood weights using exponential decay."""
+    if not 0 < half_life_days < float("inf"):
+        raise ValueError("`half_life_days` must be finite and positive.")
+
+    age_days = pl.col("days_into_season").max().over("season") - pl.col("days_into_season")
+
+    return frame.with_columns(recency_weight=(-age_days * (math.log(2) / half_life_days)).exp())
 
 
 def build_team_game_box_scores(frame: pl.DataFrame) -> pl.DataFrame:
@@ -500,9 +514,6 @@ class DataLoader:
                     pl.col("days_into_season").max().over("season")
                 ),
                 days_into_season_sq=pl.col("days_into_season").pow(2),
-                recency_weight=pl.col("days_into_season")
-                .add(pl.lit(RECENCY_PADDING))
-                .truediv(pl.col("days_into_season").add(pl.lit(RECENCY_PADDING)).max().over("season")),
                 date=pl.col("day_zero").add(pl.duration(days=pl.col("day_num"))),
                 team1_home=pl.col("team1_loc").eq("H"),
                 team2_home=pl.col("team2_loc").eq("H"),

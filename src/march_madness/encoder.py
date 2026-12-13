@@ -215,7 +215,7 @@ class SequentialEncoder(EncoderMixin, BaseEstimator):
     Outputs are two-dimensional, including for Series inputs.
     """
 
-    def __init__(self, padding: int = 1) -> None:
+    def __init__(self, padding: int = 0) -> None:
         self.padding = padding
 
     def fit(self, X: ARRAY, y=None) -> Self:

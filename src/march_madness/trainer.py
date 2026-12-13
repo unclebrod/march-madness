@@ -22,6 +22,7 @@ class Trainer(ABC):
     def __init__(
         self,
         league: League = "M",
+        study_name: str | None = None,
         pipeline: Pipeline | None = None,
         params: dict[str, Any] | None = None,
         *,
@@ -29,13 +30,17 @@ class Trainer(ABC):
     ) -> None:
         self.league = league
         self.pipeline = pipeline
-        self.params = params if params is not None else (self.load_best_params() if use_best_params else {})
+        self.study_name = study_name
         self.path = OUTPUT_DIR / self.league / self.model_name
+        self.params = (
+            params if params is not None else (self.load_best_params(study_name=study_name) if use_best_params else {})
+        )
 
-    def load_best_params(self) -> dict[str, Any] | None:
+    def load_best_params(self, study_name: str | None = None) -> dict[str, Any] | None:
         """Read saved parameters for this model version, returning None when the file is absent."""
-        # TODO: consider adding model version
-        path = self.path / "best_params.json"
+        if study_name is None:
+            return None
+        path = self.path / study_name / "best_params.json"
         if not path.exists():
             return None
         with path.open(encoding="utf-8") as file:

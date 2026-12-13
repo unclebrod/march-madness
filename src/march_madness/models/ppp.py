@@ -20,11 +20,13 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from march_madness.encoder import LabelEncoder, SequentialEncoder
-from march_madness.loader import DataLoader, Files
+from march_madness.loader import DataLoader, Files, derive_recency_weight
 from march_madness.models.numpyro_model import NumpyroModel
 from march_madness.trainer import Trainer
 
 logger = logging.getLogger(__name__)
+
+PPP_BEST_PARAMS_STUDY_NAME = "v1"
 
 PPP_NUMERIC_UNSCALED_COLUMNS = [
     "is_ncaa_tourney",
@@ -107,9 +109,8 @@ def filter_ppp_frame(frame: pl.DataFrame) -> pl.DataFrame:
 
 def get_ppp_optuna_params(trial: BaseTrial) -> dict[str, Any]:
     return {
-        "alpha": trial.suggest_float("alpha", 0.0, 1.0),
-        "beta_ppp_shared_std": trial.suggest_float("beta_ppp_std", 0.01, 0.5),
-        "beta_ppp_relative_std": trial.suggest_float("beta_ppp_std", 0.01, 0.5),
+        "beta_ppp_shared_std": trial.suggest_float("beta_ppp_shared_std", 0.01, 0.5),
+        "beta_ppp_relative_std": trial.suggest_float("beta_ppp_relative_std", 0.01, 0.5),
         "beta_pace_std": trial.suggest_float("beta_pace_std", 0.01, 0.5),
         "offense_global_mean_std": trial.suggest_float("offense_global_mean_std", 0.1, 1),
         "defense_global_mean_std": trial.suggest_float("defense_global_mean_std", 0.1, 1),
@@ -127,7 +128,7 @@ def get_ppp_optuna_params(trial: BaseTrial) -> dict[str, Any]:
     }
 
 
-def make_ppp_pipeline(*, season_padding: int = 1) -> Pipeline:
+def make_ppp_pipeline(*, season_padding: int = 0) -> Pipeline:
     """Create a pipeline for points per possession modeling."""
 
     # We want to keep relative context columns separate from shared context columns for scaling purposes.
@@ -288,7 +289,6 @@ class PointsPerPossessionModel(NumpyroModel):
     def model(
         self,
         data: PointsPerPossessionData,
-        alpha: float = 1.0,  # recency weighting parameter; higher values correspond to more weight on recent games
         beta_ppp_shared_std: float = 0.05,
         beta_ppp_relative_std: float = 0.05,
         beta_pace_std: float = 0.05,
@@ -325,12 +325,6 @@ class PointsPerPossessionModel(NumpyroModel):
         fixed_effects_ppp_shared = jnp.dot(data.context_shared, beta_ppp_shared)
         fixed_effects_ppp_relative = jnp.dot(data.context_relative, beta_ppp_relative)
         fixed_effects_pace = jnp.dot(data.context_shared, beta_pace)
-
-        # ---- Recency weighting ----
-        if data.recency_weight is not None:
-            scale = jnp.exp(alpha * data.recency_weight)
-        else:
-            scale = jnp.ones(n_games)
 
         # ---- Global means & standard deviations for each offense, defense, and pace ----
         offense_global_mean = numpyro.sample("offense_global_mean", dist.Normal(0, offense_global_mean_std))
@@ -428,7 +422,7 @@ class PointsPerPossessionModel(NumpyroModel):
         phi_score = numpyro.sample("phi_score", dist.Exponential(phi_score_rate))
 
         with numpyro.plate("games", size=n_games):
-            with numpyro.handlers.scale(scale=scale):
+            with numpyro.handlers.scale(scale=data.recency_weight):
                 numpyro.sample("possessions", dist.Poisson(possessions), obs=data.avg_poss)
                 numpyro.sample("team1_score", dist.NegativeBinomial2(team1_score, phi_score), obs=data.team1_score)
                 numpyro.sample("team2_score", dist.NegativeBinomial2(team2_score, phi_score), obs=data.team2_score)
@@ -447,18 +441,23 @@ class PointsPerPossessionTrainer(Trainer):
 
     model_name: ClassVar[str] = "ppp"
 
-    def __init__(self, seed: int = 42, **kwargs) -> None:
+    def __init__(self, seed: int = 42, season_padding: int = 0, **kwargs) -> None:
         self.model = PointsPerPossessionModel()
         self.seed = seed
         self.fit_frame_: pl.DataFrame | None = None
-        super().__init__(pipeline=make_ppp_pipeline(), **kwargs)
+        super().__init__(
+            pipeline=make_ppp_pipeline(season_padding=season_padding),
+            study_name=PPP_BEST_PARAMS_STUDY_NAME,
+            **kwargs,
+        )
 
     def fit(
         self,
         frame: pl.DataFrame,
+        half_life_days: float = 60.0,
         **kwargs,
     ) -> None:
-        observation_frame = filter_ppp_frame(frame)
+        observation_frame = frame.pipe(filter_ppp_frame).pipe(derive_recency_weight, half_life_days=half_life_days)
         feature_frame = self.pipeline.fit_transform(observation_frame.select(PPP_FEATURE_COLUMNS))
         data = self.generate_data(
             feature_frame=feature_frame,
