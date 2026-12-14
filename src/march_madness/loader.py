@@ -332,6 +332,8 @@ class Files:
     ncaa_tourney_seed_round_slots = FileConfig(name="NCAATourneySeedRoundSlots", requires_league=True, men_only=True)
     ncaa_tourney_seeds = FileConfig(name="NCAATourneySeeds", requires_league=True)
     ncaa_tourney_slots = FileConfig(name="NCAATourneySlots", requires_league=True)
+    ncaa_tourney_schedule = FileConfig(name="NCAATourneySchedule", requires_league=False)
+    ncaa_tourney_schedule_supplement = FileConfig(name="tournament_schedule_supplement", requires_league=False)
     regular_season_compact_results = FileConfig(name="RegularSeasonCompactResults", requires_league=True)
     regular_season_detailed_results = FileConfig(name="RegularSeasonDetailedResults", requires_league=True)
     seasons = FileConfig(name="Seasons", requires_league=True)

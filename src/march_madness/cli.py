@@ -9,6 +9,7 @@ from march_madness.elo import run_elo
 from march_madness.geocoding import run_geocode
 from march_madness.odds import run_odds
 from march_madness.predict import run_predict
+from march_madness.tournament_schedule import run_tournament_schedule
 from march_madness.tune import run_tune
 from march_madness.types import EspnLeague, League
 
@@ -124,4 +125,17 @@ def elo(
         k_factor=k_factor,
         advantage_scale=advantage_scale,
         max_upset_boost=max_upset_boost,
+    )
+
+
+@app.command
+def tournament_schedule(
+    *,
+    league: League | None = None,
+    season: int | None = None,
+) -> None:
+    """Build NCAA tournament dates, sites, and hosting assignments."""
+    run_tournament_schedule(
+        league=league,
+        season=season,
     )
