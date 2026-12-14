@@ -58,14 +58,14 @@ WOMEN_2021_SOURCE = (
 
 
 def resolve_bracket(
-    seeds: pl.DataFrame,
-    slots: pl.DataFrame,
+    seeds_frame: pl.DataFrame,
+    slots_frame: pl.DataFrame,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Return scheduled slots and unordered team-pair mappings without using results.
 
     Parameters
     ----------
-    seeds, slots : pl.DataFrame
+    seeds_frame, slots_frame : pl.DataFrame
         One season of Kaggle seeds and slot definitions, with original columns.
 
     Returns
@@ -78,12 +78,12 @@ def resolve_bracket(
     ValueError
         If seeds, slots, references, or bracket branches are inconsistent.
     """
-    if seeds["Seed"].n_unique() != seeds.height or seeds["TeamID"].n_unique() != seeds.height:
+    if seeds_frame["Seed"].n_unique() != seeds_frame.height or seeds_frame["TeamID"].n_unique() != seeds_frame.height:
         raise ValueError("Duplicate seeds or teams in bracket.")
-    if slots["Slot"].n_unique() != slots.height:
+    if slots_frame["Slot"].n_unique() != slots_frame.height:
         raise ValueError("Duplicate bracket slots.")
-    teams = dict(seeds.select("Seed", "TeamID").iter_rows())
-    branches = {slot: (a, b) for slot, a, b in slots.select("Slot", "StrongSeed", "WeakSeed").iter_rows()}
+    teams = dict(seeds_frame.select("Seed", "TeamID").iter_rows())
+    branches = {slot: (a, b) for slot, a, b in slots_frame.select("Slot", "StrongSeed", "WeakSeed").iter_rows()}
     if teams.keys() & branches.keys():
         raise ValueError("Seed and slot identifiers overlap.")
     active = set()
@@ -112,7 +112,7 @@ def resolve_bracket(
     roots = branches.keys() - {ref for refs in branches.values() for ref in refs}
     if len(roots) != 1 or descendants(next(iter(roots))) != frozenset(teams.values()):
         raise ValueError("Bracket must have one root containing every seeded team.")
-    schedule = slots.select(pl.col("Slot").alias("slot")).with_columns(
+    schedule_frame = slots_frame.select(pl.col("Slot").alias("slot")).with_columns(
         pl.col("slot").str.extract(r"^R([1-6])", 1).cast(pl.Int64).fill_null(0).alias("round")
     )
     pair_frame = pl.DataFrame(
@@ -120,7 +120,121 @@ def resolve_bracket(
         schema={"team_low": pl.Int64, "team_high": pl.Int64, "slot": pl.String},
         orient="row",
     )
-    return schedule, pair_frame
+    return schedule_frame, pair_frame
+
+
+def resolve_tournament_matchups(
+    matchups_frame: pl.DataFrame,
+    *,
+    seeds_frame: pl.DataFrame,
+    slots_frame: pl.DataFrame,
+) -> pl.DataFrame:
+    """Attach full seeds and conditional tournament meeting slots to matchups.
+
+    Parameters
+    ----------
+    matchups_frame : pl.DataFrame
+        One league's matchups containing season, team1_id, and team2_id.
+        Existing columns, team ordering, row ordering, and duplicates are retained.
+    seeds_frame : pl.DataFrame
+        Kaggle seeds with Season, Seed, and TeamID; may span multiple seasons.
+    slots_frame : pl.DataFrame
+        Kaggle slots with Season, Slot, StrongSeed, and WeakSeed.
+
+    Returns
+    -------
+    pl.DataFrame
+        Input with `team1_seed`, `team2_seed`, `tourney_slot`, and `tourney_round` added.
+        Round zero identifies First Four games. Available individual seeds are
+        retained; missing identifiers, unseeded teams, absent seed seasons, and
+        self-matchups have null meeting metadata. No outcomes or schedule files
+        are used to determine the conditional meeting slot.
+
+    Raises
+    ------
+    ValueError
+        If required columns are missing, output names already exist, or a
+        relevant seeded season has missing or invalid bracket definitions.
+    """
+    output_schema = {
+        "team1_seed": pl.String,
+        "team2_seed": pl.String,
+        "tourney_slot": pl.String,
+        "tourney_round": pl.Int64,
+    }
+    for name, frame, required in (
+        ("matchups_frame", matchups_frame, {"season", "team1_id", "team2_id"}),
+        ("seeds_frame", seeds_frame, {"Season", "Seed", "TeamID"}),
+        ("slots_frame", slots_frame, {"Season", "Slot", "StrongSeed", "WeakSeed"}),
+    ):
+        if missing := required - set(frame.columns):
+            raise ValueError(f"{name} is missing required columns: {sorted(missing)}")
+    if collisions := set(output_schema) & set(matchups_frame.columns):
+        raise ValueError(f"Matchups already contain output columns: {sorted(collisions)}")
+    if matchups_frame.is_empty():
+        return matchups_frame.with_columns(**{name: pl.lit(None, dtype=dtype) for name, dtype in output_schema.items()})
+
+    # Work on a narrow frame so temporary names cannot collide with caller data.
+    working_frame = matchups_frame.select(pl.col("season", "team1_id", "team2_id").cast(pl.Int64))
+    seed_frames: list[pl.DataFrame] = []
+    pair_frames: list[pl.DataFrame] = []
+    for year in working_frame["season"].drop_nulls().unique().sort():
+        year_seeds_frame = seeds_frame.filter(pl.col("Season") == year).select("Seed", "TeamID")
+        if year_seeds_frame.is_empty():
+            continue
+        year_slots_frame = slots_frame.filter(pl.col("Season") == year).select("Slot", "StrongSeed", "WeakSeed")
+        if year_slots_frame.is_empty():
+            raise ValueError(f"Seeded season {year} has no slot definitions.")
+        if any(year_seeds_frame.null_count().row(0)) or any(year_slots_frame.null_count().row(0)):
+            raise ValueError(f"Null seed or slot definitions for season {year}.")
+        try:
+            schedule_frame, pair_frame = resolve_bracket(
+                seeds_frame=year_seeds_frame,
+                slots_frame=year_slots_frame,
+            )
+        except ValueError as error:
+            raise ValueError(f"Invalid bracket for season {year}: {error}") from error
+        seed_frames.append(
+            year_seeds_frame.select(
+                season=pl.lit(year, dtype=pl.Int64),
+                TeamID=pl.col("TeamID").cast(pl.Int64),
+                Seed=pl.col("Seed").cast(pl.String),
+            )
+        )
+        pair_frames.append(
+            pair_frame.join(schedule_frame, on="slot", validate="m:1").select(
+                season=pl.lit(year, dtype=pl.Int64),
+                team_low=pl.col("team_low"),
+                team_high=pl.col("team_high"),
+                tourney_slot=pl.col("slot"),
+                tourney_round=pl.col("round"),
+            )
+        )
+    if not seed_frames:
+        return matchups_frame.with_columns(**{name: pl.lit(None, dtype=dtype) for name, dtype in output_schema.items()})
+
+    seed_lookup_frame = pl.concat(seed_frames)
+    for team in ("team1", "team2"):
+        working_frame = working_frame.join(
+            seed_lookup_frame.rename({"TeamID": f"{team}_id", "Seed": f"{team}_seed"}),
+            on=["season", f"{team}_id"],
+            how="left",
+            validate="m:1",
+            maintain_order="left",
+        )
+    # Horizontal min/max otherwise ignore nulls, potentially making a partial pair.
+    complete_pair = pl.col("team1_id").is_not_null() & pl.col("team2_id").is_not_null()
+    working_frame = working_frame.with_columns(
+        team_low=pl.when(complete_pair).then(pl.min_horizontal("team1_id", "team2_id")),
+        team_high=pl.when(complete_pair).then(pl.max_horizontal("team1_id", "team2_id")),
+    ).join(
+        pl.concat(pair_frames),
+        on=["season", "team_low", "team_high"],
+        how="left",
+        validate="m:1",
+        maintain_order="left",
+    )
+    return matchups_frame.with_columns(working_frame.select(*output_schema).get_columns())
 
 
 def _read_supplement(loader: DataLoader) -> pl.DataFrame:
@@ -160,20 +274,23 @@ def _validate_assignments(
         frame.select(pl.col("source_published_date").str.to_date("%Y-%m-%d", strict=True))
 
 
-def merge_assignments(base: pl.DataFrame, supplement: pl.DataFrame) -> pl.DataFrame:
+def merge_assignments(
+    base_frame: pl.DataFrame,
+    supplement_frame: pl.DataFrame,
+) -> pl.DataFrame:
     """Fill missing observations with compatible, field-specific supplemental records.
 
     Observed dates and cities win conflicts. Hosting is independent of source
     H/A/N labels. Conflicting supplemental values raise ValueError.
     """
-    records = {tuple(row[k] for k in KEY): row for row in base.iter_rows(named=True)}
+    records = {tuple(row[k] for k in KEY): row for row in base_frame.iter_rows(named=True)}
     fields = {
         "date": ("early_day_num", "late_day_num"),
         "city": ("city_id",),
         "hosting": ("host_team_id", "hosting_status"),
     }
     assignments = {}
-    for row in supplement.sort([*KEY, "source_published_date", "source_url"]).iter_rows(named=True):
+    for row in supplement_frame.sort([*KEY, "source_published_date", "source_url"]).iter_rows(named=True):
         key = tuple(row[k] for k in KEY)
         if key not in records:
             raise ValueError(f"Supplement references a slot without a seeded bracket: {key}")

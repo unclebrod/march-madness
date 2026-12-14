@@ -17,6 +17,7 @@ from march_madness.tournament_schedule import (
     build_tournament_schedule,
     merge_assignments,
     resolve_bracket,
+    resolve_tournament_matchups,
     run_tournament_schedule,
 )
 
@@ -58,6 +59,95 @@ class BracketTests(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 resolve_bracket(self.seeds, frame)
+
+
+class MatchupTests(unittest.TestCase):
+    def setUp(self):
+        fixture = BracketTests()
+        fixture.setUp()
+        self.seeds_frame = fixture.seeds.with_columns(Season=pl.lit(2025))
+        self.slots_frame = fixture.slots.with_columns(Season=pl.lit(2025))
+
+    def resolve(self, frame, **kwargs):
+        return resolve_tournament_matchups(
+            frame,
+            seeds_frame=kwargs.get("seeds_frame", self.seeds_frame),
+            slots_frame=kwargs.get("slots_frame", self.slots_frame),
+        )
+
+    def test_first_four_swapping_and_preserved_input(self):
+        frame = pl.DataFrame(
+            {
+                "season": [2025] * 7,
+                "team1_id": [2, 1, 3, 3, 1, 1, 5],
+                "team2_id": [3, 2, 1, 5, 4, 4, 3],
+                "team_low": [99] * 7,
+                "slot": ["caller metadata"] * 7,
+                "ID": [9, 8, 7, 6, 5, 5, 4],
+            }
+        ).with_columns(pl.col("season", "team1_id", "team2_id").cast(pl.Int32))
+        result = self.resolve(frame)
+        self.assertTrue(result.select(frame.columns).equals(frame))
+        self.assertEqual(result["tourney_slot"].to_list(), ["W16", "R1W1", "R1W1", "R2W1", "R2W1", "R2W1", "R2W1"])
+        self.assertEqual(result["tourney_round"].to_list(), [0, 1, 1, 2, 2, 2, 2])
+        self.assertEqual(result["team1_seed"].to_list(), ["W16a", "W01", "W16b", "W16b", "W01", "W01", "W09"])
+        self.assertEqual(result["team2_seed"].to_list(), ["W16b", "W16a", "W01", "W09", "W08", "W08", "W16b"])
+
+    def test_missing_ids_unseeded_teams_absent_seasons_and_self_matchups(self):
+        frame = pl.DataFrame(
+            {
+                "season": [2025, 2025, 2025, 2025, 2020, None],
+                "team1_id": [1, None, 1, 1, 1, 1],
+                "team2_id": [999, 2, None, 1, 2, 2],
+            }
+        )
+        result = self.resolve(frame)
+        self.assertEqual(result["team1_seed"].to_list(), ["W01", None, "W01", "W01", None, None])
+        self.assertEqual(result["team2_seed"].to_list(), [None, "W16a", None, "W01", None, None])
+        self.assertEqual(result["tourney_slot"].null_count(), frame.height)
+        self.assertEqual(result["tourney_round"].null_count(), frame.height)
+        no_seeds = self.resolve(frame.with_columns(season=pl.lit(2020)))
+        self.assertEqual(no_seeds["team1_seed"].null_count(), frame.height)
+
+    def test_multiple_seasons_and_only_relevant_brackets(self):
+        other_seeds = self.seeds_frame.with_columns(Season=pl.lit(2026), TeamID=pl.col("TeamID") + 10)
+        other_slots = self.slots_frame.with_columns(Season=pl.lit(2026))
+        # Irrelevant malformed data must not affect requested seasons.
+        irrelevant_seeds = self.seeds_frame.head(1).with_columns(Season=pl.lit(2030))
+        frame = pl.DataFrame({"season": [2026, 2025, 2026], "team1_id": [12, 2, 1], "team2_id": [13, 3, 2]})
+        result = self.resolve(
+            frame,
+            seeds_frame=pl.concat([self.seeds_frame, other_seeds, irrelevant_seeds]),
+            slots_frame=pl.concat([self.slots_frame, other_slots]),
+        )
+        self.assertEqual(result["tourney_slot"].to_list(), ["W16", "W16", None])
+
+    def test_empty_frame_has_typed_metadata(self):
+        frame = pl.DataFrame(schema={"season": pl.Int32, "team1_id": pl.Int64, "team2_id": pl.Int64, "note": pl.String})
+        result = self.resolve(frame)
+        self.assertEqual(result.height, 0)
+        self.assertEqual(result.schema["tourney_round"], pl.Int64)
+        self.assertEqual(result.schema["team1_seed"], pl.String)
+        self.assertEqual(result.schema["season"], pl.Int32)
+        self.assertEqual(result.columns[:4], frame.columns)
+
+    def test_bad_inputs_fail_clearly(self):
+        frame = pl.DataFrame({"season": [2025], "team1_id": [1], "team2_id": [2]})
+        for column in ["team1_seed", "team2_seed", "tourney_slot", "tourney_round"]:
+            with self.assertRaisesRegex(ValueError, "output columns"):
+                self.resolve(frame.with_columns(**{column: pl.lit(None)}))
+        with self.assertRaisesRegex(ValueError, "matchups_frame.*required"):
+            self.resolve(frame.drop("team2_id"))
+        with self.assertRaisesRegex(ValueError, "seeds_frame.*required"):
+            self.resolve(frame, seeds_frame=self.seeds_frame.drop("Seed"))
+        with self.assertRaisesRegex(ValueError, "slots_frame.*required"):
+            self.resolve(frame, slots_frame=self.slots_frame.drop("Slot"))
+        with self.assertRaisesRegex(ValueError, "2025.*no slot"):
+            self.resolve(frame, slots_frame=self.slots_frame.clear())
+        with self.assertRaisesRegex(ValueError, "Invalid bracket.*2025"):
+            self.resolve(frame, seeds_frame=pl.concat([self.seeds_frame, self.seeds_frame.head(1)]))
+        with self.assertRaisesRegex(ValueError, "Null seed or slot"):
+            self.resolve(frame, seeds_frame=self.seeds_frame.with_columns(Seed=pl.lit(None, dtype=pl.String)))
 
 
 class MergeTests(unittest.TestCase):
@@ -168,6 +258,33 @@ class LocalDataTests(unittest.TestCase):
             .to_list(),
             ["neutral"],
         )
+
+    def test_public_matchup_resolver_on_both_leagues_history(self):
+        from march_madness.loader import DataLoader, Files
+
+        for league, expected_games in [("M", 2585), ("W", 1717)]:
+            loader = DataLoader(league=league)
+            matchups_frame = (
+                loader.read(Files.ncaa_tourney_compact_results)
+                .filter(pl.col("Season") <= 2025)
+                .rename(
+                    {
+                        "Season": "season",
+                        "WTeamID": "team1_id",
+                        "LTeamID": "team2_id",
+                    }
+                )
+            )
+            result = resolve_tournament_matchups(
+                matchups_frame,
+                seeds_frame=loader.read(Files.ncaa_tourney_seeds),
+                slots_frame=loader.read(Files.ncaa_tourney_slots),
+            )
+            self.assertEqual(result.height, expected_games)
+            self.assertEqual(result["tourney_slot"].null_count(), 0)
+            self.assertTrue(result.select(matchups_frame.columns).equals(matchups_frame))
+            for _, season_frame in result.group_by("season"):
+                self.assertEqual(season_frame["tourney_slot"].n_unique(), season_frame.height)
 
     def test_host_is_retained_for_visitors_and_first_four(self):
         women = self.frame.filter((pl.col("season") == 2026) & (pl.col("league") == "W"))
