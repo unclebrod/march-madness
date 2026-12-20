@@ -511,6 +511,7 @@ class DataLoader:
                 # Before 2003, there's only secondary results
                 # `days_into_season` won't fully make sense for these early seasons
                 days_into_season=pl.col("day_num").sub(pl.col("day_num").min().over("season")),
+                day_num_sq=pl.col("day_num").pow(2),
             )
             .with_columns(
                 days_into_season_norm=pl.col("days_into_season").truediv(

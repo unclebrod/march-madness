@@ -43,8 +43,11 @@ PPP_NUMERIC_UNSCALED_COLUMNS = [
     "4in5_diff_abs",
 ]
 PPP_NUMERIC_SCALED_COLUMNS = [
-    "days_into_season_norm",
-    "days_into_season_norm_sq",
+    # Opting for day_num and day_num_sq instead because they are simpler and avoid potential issues with normalization
+    # "days_into_season_norm",
+    # "days_into_season_norm_sq",
+    "day_num",
+    "day_num_sq",
     "log_travel_distance_diff",
     "log_elevation_change_diff",
     "b2b_total",
@@ -55,8 +58,11 @@ PPP_NUMERIC_SCALED_COLUMNS = [
 PPP_SHARED_CONTEXT_COLUMNS = [
     "is_ncaa_tourney",
     "is_conf_tourney",
-    "days_into_season_norm",
-    "days_into_season_norm_sq",
+    "day_num",
+    "day_num_sq",
+    # Opting for day_num and day_num_sq instead because they are simpler and avoid potential issues with normalization
+    # "days_into_season_norm",
+    # "days_into_season_norm_sq",
     "b2b_total",
     "2in3_total",
     "3in4_total",
