@@ -2,7 +2,7 @@
 
 The supplemental CSV is maintained separately in data/. It contains partial
 records keyed by league, season, and slot; compatible records may cite different
-sources. Rebuilding never uses H/A/N labels to infer tournament hosts.
+sources. Rebuilding never uses NCAA tournament H/A/N labels to infer hosts.
 """
 
 import logging
@@ -237,6 +237,146 @@ def resolve_tournament_matchups(
     return matchups_frame.with_columns(working_frame.select(*output_schema).get_columns())
 
 
+def derive_womens_tournament_hosting(
+    schedule_frame: pl.DataFrame,
+    *,
+    seeds_frame: pl.DataFrame,
+    slots_frame: pl.DataFrame,
+    regular_season_frame: pl.DataFrame,
+    game_cities_frame: pl.DataFrame,
+) -> pl.DataFrame:
+    """Infer women's opening-round hosts from conservative home-city evidence.
+
+    Parameters
+    ----------
+    schedule_frame : pl.DataFrame
+        Schedule records with the generated output schema. Existing assignments
+        are retained. Only unknown women's rounds 0–2 from 2010 onward qualify.
+    seeds_frame, slots_frame : pl.DataFrame
+        Women's Kaggle seeds and slot definitions, including Season columns.
+    regular_season_frame : pl.DataFrame
+        Women's compact regular-season results. Identified home games establish
+        seasonal city evidence; NCAA tournament location labels are never used.
+    game_cities_frame : pl.DataFrame
+        Women's Kaggle game cities. Only Regular records contribute evidence.
+
+    Returns
+    -------
+    pl.DataFrame
+        Schedule with qualifying hosting fields filled, preserving rows, order,
+        and all other columns. Ambiguous cases remain unknown for verification.
+
+    Notes
+    -----
+    A qualifying city is a tied modal home city supported by games on at least
+    two dates. A pod needs one city and one participating candidate, with no
+    competing school having qualifying evidence in that city. From 2015 onward
+    the inferred host must be the pod's sole seed on lines 1–4. The 2021 neutral
+    exception is preserved. Verified supplemental assignments are merged later.
+    """
+    eligible_frame = schedule_frame.filter(
+        (pl.col("league") == "W")
+        & (pl.col("season") >= 2010)
+        & (pl.col("season") != 2021)
+        & pl.col("round").is_between(0, 2)
+    )
+    if eligible_frame.is_empty():
+        return schedule_frame.clone()
+    home_frame = (
+        regular_season_frame.filter(pl.col("DayNum") <= 132)
+        .join(
+            game_cities_frame.filter(pl.col("CRType") == "Regular").select(
+                "Season", "DayNum", "WTeamID", "LTeamID", "CityID"
+            ),
+            on=["Season", "DayNum", "WTeamID", "LTeamID"],
+            how="inner",
+            validate="1:1",
+        )
+        .select(
+            "Season",
+            "DayNum",
+            "CityID",
+            TeamID=pl.when(pl.col("WLoc") == "H")
+            .then(pl.col("WTeamID"))
+            .when(pl.col("WLoc") == "A")
+            .then(pl.col("LTeamID")),
+        )
+        .drop_nulls()
+        .group_by("Season", "TeamID", "CityID")
+        .agg(pl.col("DayNum").n_unique().alias("home_dates"))
+        .filter(
+            (pl.col("home_dates") >= 2) & (pl.col("home_dates") == pl.col("home_dates").max().over("Season", "TeamID"))
+        )
+    )
+    home_cities = {
+        (year, team): set(frame["CityID"]) for (year, team), frame in home_frame.group_by("Season", "TeamID")
+    }
+    city_teams = {(year, city): set(frame["TeamID"]) for (year, city), frame in home_frame.group_by("Season", "CityID")}
+    assignments = {}
+    reasons = {}
+    for (year,), year_schedule_frame in eligible_frame.group_by("season"):
+        year_seeds_frame = seeds_frame.filter(pl.col("Season") == year)
+        year_slots_frame = slots_frame.filter(pl.col("Season") == year)
+        if year_seeds_frame.is_empty() or year_slots_frame.is_empty():
+            continue
+        seed_map = dict(year_seeds_frame.select("Seed", "TeamID").iter_rows())
+        branches = {
+            slot: (left, right)
+            for slot, left, right in year_slots_frame.select("Slot", "StrongSeed", "WeakSeed").iter_rows()
+        }
+        parents = {child: slot for slot, children in branches.items() for child in children}
+        # Reuse the existing graph validation before following parent links.
+        resolve_bracket(year_seeds_frame, year_slots_frame)
+
+        def pod_for(ref, parents=parents):
+            while not ref.startswith("R2"):
+                ref = parents[ref]
+            return ref
+
+        pod_teams = {}
+        for seed, team in seed_map.items():
+            pod_teams.setdefault(pod_for(seed), set()).add(team)
+        schedule_rows = year_schedule_frame.to_dicts()
+        pod_rows = {}
+        for row in schedule_rows:
+            pod_rows.setdefault(pod_for(row["slot"]), []).append(row)
+        top_seeds = {team for seed, team in seed_map.items() if int(seed[1:3]) <= 4}
+        for pod, rows in pod_rows.items():
+            cities = {row["city_id"] for row in rows if row["city_id"] is not None}
+            reason = None
+            if len(cities) != 1:
+                reason = "missing_or_conflicting_city"
+            else:
+                city = next(iter(cities))
+                candidates = {team for team in pod_teams[pod] if city in home_cities.get((year, team), set())}
+                if len(candidates) != 1:
+                    reason = "no_unique_participating_candidate"
+                else:
+                    host = next(iter(candidates))
+                    if city_teams.get((year, city), set()) != {host}:
+                        reason = "shared_home_city"
+                    elif year >= 2015 and pod_teams[pod] & top_seeds != {host}:
+                        reason = "replacement_host_requires_verification"
+            if reason is not None:
+                reasons[reason] = reasons.get(reason, 0) + 1
+                logger.debug("Women's hosting unresolved for %s %s: %s", year, pod, reason)
+                continue
+            for row in rows:
+                if row["hosting_status"] == "unknown" and row["city_id"] == city:
+                    assignments[(year, row["slot"])] = host
+    rows = schedule_frame.to_dicts()
+    for row in rows:
+        if row["league"] == "W" and (host := assignments.get((row["season"], row["slot"]))) is not None:
+            row.update(
+                host_team_id=host,
+                hosting_status="host",
+                hosting_source="inferred:WRegularSeasonCompactResults.csv+WGameCities.csv:modal-home-city-v1",
+                hosting_source_published_date=None,
+            )
+    logger.info("Inferred %s women's hosting assignments; unresolved pod reasons: %s", len(assignments), reasons)
+    return pl.DataFrame(rows, schema=schedule_frame.schema)
+
+
 def _read_supplement(loader: DataLoader) -> pl.DataFrame:
     try:
         frame = loader.read(Files.ncaa_tourney_schedule_supplement)
@@ -415,6 +555,15 @@ def build_tournament_schedule(
             frames.append(pl.DataFrame(rows, schema=OUTPUT_SCHEMA))
             logger.info("Mapped %s %s: %s played games, %s bracket slots.", selected, year, games.height, base.height)
     base = pl.concat(frames) if frames else pl.DataFrame(schema=OUTPUT_SCHEMA)
+    if league in (None, "W"):
+        women_loader = loaders["W"]
+        base = derive_womens_tournament_hosting(
+            base,
+            seeds_frame=women_loader.read(Files.ncaa_tourney_seeds),
+            slots_frame=women_loader.read(Files.ncaa_tourney_slots),
+            regular_season_frame=women_loader.read(Files.regular_season_compact_results),
+            game_cities_frame=women_loader.read(Files.game_cities),
+        )
     selected_supplement = supplement
     if league is not None:
         selected_supplement = selected_supplement.filter(pl.col("league") == league)

@@ -13,7 +13,7 @@ from optuna.samplers import TPESampler
 from sklearn.metrics import root_mean_squared_error
 
 from march_madness.loader import DataLoader
-from march_madness.models.ppp import PPP_BEST_PARAMS_STUDY_NAME, PointsPerPossessionTrainer, get_ppp_optuna_params
+from march_madness.models.ppp_model import PPP_BEST_PARAMS_STUDY_NAME, PointsPerPossessionTrainer, get_ppp_optuna_params
 from march_madness.settings import OUTPUT_DIR
 from march_madness.types import League
 

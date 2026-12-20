@@ -15,6 +15,7 @@ from march_madness.tournament_schedule import (
     SUPPLEMENT_SCHEMA,
     _validate_assignments,
     build_tournament_schedule,
+    derive_womens_tournament_hosting,
     merge_assignments,
     resolve_bracket,
     resolve_tournament_matchups,
@@ -148,6 +149,145 @@ class MatchupTests(unittest.TestCase):
             self.resolve(frame, seeds_frame=pl.concat([self.seeds_frame, self.seeds_frame.head(1)]))
         with self.assertRaisesRegex(ValueError, "Null seed or slot"):
             self.resolve(frame, seeds_frame=self.seeds_frame.with_columns(Seed=pl.lit(None, dtype=pl.String)))
+
+
+class WomensHostingTests(unittest.TestCase):
+    def setUp(self):
+        fixture = BracketTests()
+        fixture.setUp()
+        self.seeds_frame = fixture.seeds.with_columns(Season=pl.lit(2014))
+        self.slots_frame = fixture.slots.with_columns(Season=pl.lit(2014))
+        schedule_frame, _ = resolve_bracket(self.seeds_frame, self.slots_frame)
+        rows = []
+        for slot, game_round in schedule_frame.iter_rows():
+            row = dict.fromkeys(OUTPUT_SCHEMA)
+            row.update(league="W", season=2014, slot=slot, round=game_round, city_id=10, hosting_status="unknown")
+            rows.append(row)
+        self.schedule_frame = pl.DataFrame(rows, schema=OUTPUT_SCHEMA)
+        self.regular_season_frame = pl.DataFrame(
+            {
+                "Season": [2014, 2014],
+                "DayNum": [1, 2],
+                "WTeamID": [1, 1],
+                "LTeamID": [90, 91],
+                "WLoc": ["H", "H"],
+            }
+        )
+        self.game_cities_frame = self.regular_season_frame.select(
+            "Season",
+            "DayNum",
+            "WTeamID",
+            "LTeamID",
+        ).with_columns(CRType=pl.lit("Regular"), CityID=pl.lit(10))
+
+    def derive(self, **kwargs):
+        return derive_womens_tournament_hosting(
+            **{
+                name: kwargs.get(name, getattr(self, name))
+                for name in (
+                    "schedule_frame",
+                    "seeds_frame",
+                    "slots_frame",
+                    "regular_season_frame",
+                    "game_cities_frame",
+                )
+            }
+        )
+
+    def test_pod_host_retained_for_visitors_and_first_four(self):
+        result = self.derive()
+        self.assertEqual(result["host_team_id"].to_list(), [1] * 4)
+        self.assertEqual(result["hosting_status"].to_list(), ["host"] * 4)
+        self.assertTrue(result["hosting_source"].str.starts_with("inferred:").all())
+        self.assertEqual(result["hosting_source_published_date"].null_count(), 4)
+        untouched = [column for column in self.schedule_frame.columns if not column.startswith("host")]
+        self.assertTrue(result.select(untouched).equals(self.schedule_frame.select(untouched)))
+        # Hosting a pod does not require appearing in each game (R1W8 and W16).
+        self.assertEqual(result.filter(pl.col("slot") == "R1W8")["host_team_id"].item(), 1)
+        reversed_result = self.derive(schedule_frame=self.schedule_frame.reverse())
+        self.assertEqual(reversed_result["slot"].to_list(), self.schedule_frame.reverse()["slot"].to_list())
+
+    def test_era_rules_and_preserved_assignments(self):
+        # Seed 8 can host a predetermined site in 2014, but needs verification in 2015.
+        regular = self.regular_season_frame.with_columns(WTeamID=pl.lit(4))
+        cities = self.game_cities_frame.with_columns(WTeamID=pl.lit(4))
+        self.assertEqual(
+            self.derive(regular_season_frame=regular, game_cities_frame=cities)["host_team_id"].to_list(), [4] * 4
+        )
+        modern = self.derive(
+            schedule_frame=self.schedule_frame.with_columns(season=pl.lit(2015)),
+            seeds_frame=self.seeds_frame.with_columns(Season=pl.lit(2015)),
+            slots_frame=self.slots_frame.with_columns(Season=pl.lit(2015)),
+            regular_season_frame=regular.with_columns(Season=pl.lit(2015)),
+            game_cities_frame=cities.with_columns(Season=pl.lit(2015)),
+        )
+        self.assertEqual(modern["hosting_status"].unique().to_list(), ["unknown"])
+        for frame in [
+            self.schedule_frame.with_columns(season=pl.lit(2009)),
+            self.schedule_frame.with_columns(season=pl.lit(2021), hosting_status=pl.lit("neutral")),
+            self.schedule_frame.with_columns(league=pl.lit("M")),
+            self.schedule_frame.with_columns(
+                host_team_id=pl.lit(4), hosting_status=pl.lit("host"), hosting_source=pl.lit("verified")
+            ),
+        ]:
+            self.assertTrue(self.derive(schedule_frame=frame).equals(frame))
+
+    def test_shared_missing_and_conflicting_evidence_stays_unknown(self):
+        competitor_regular = self.regular_season_frame.with_columns(WTeamID=pl.lit(999, dtype=pl.Int64))
+        competitor_cities = self.game_cities_frame.with_columns(WTeamID=pl.lit(999, dtype=pl.Int64))
+        cases = [
+            {"regular_season_frame": self.regular_season_frame.head(1)},
+            {
+                "regular_season_frame": self.regular_season_frame.with_columns(WTeamID=pl.lit(999)),
+                "game_cities_frame": competitor_cities,
+            },
+            {
+                "regular_season_frame": pl.concat([self.regular_season_frame, competitor_regular]),
+                "game_cities_frame": pl.concat([self.game_cities_frame, competitor_cities]),
+            },
+            {
+                "schedule_frame": self.schedule_frame.with_columns(
+                    city_id=pl.when(pl.col("slot") == "R1W8").then(11).otherwise(10)
+                )
+            },
+            {"schedule_frame": self.schedule_frame.with_columns(city_id=pl.lit(None, dtype=pl.Int64))},
+            {"game_cities_frame": self.game_cities_frame.with_columns(CRType=pl.lit("NCAA"))},
+        ]
+        for changes in cases:
+            self.assertEqual(self.derive(**changes)["hosting_status"].unique().to_list(), ["unknown"])
+
+    def test_tied_modal_cities_and_independent_regular_observations(self):
+        other_regular = self.regular_season_frame.with_columns(DayNum=pl.col("DayNum") + 2)
+        other_cities = self.game_cities_frame.with_columns(DayNum=pl.col("DayNum") + 2, CityID=pl.lit(11))
+        result = self.derive(
+            regular_season_frame=pl.concat([self.regular_season_frame, other_regular]),
+            game_cities_frame=pl.concat([self.game_cities_frame, other_cities]),
+        )
+        self.assertEqual(result["host_team_id"].to_list(), [1] * 4)
+        # Mislabelled NCAA records cannot supply or contaminate home-city evidence.
+        fake_cities = self.game_cities_frame.with_columns(CRType=pl.lit("NCAA"), CityID=pl.lit(999))
+        self.assertTrue(
+            self.derive(game_cities_frame=pl.concat([self.game_cities_frame, fake_cities])).equals(self.derive())
+        )
+        one_date_result = self.derive(
+            regular_season_frame=self.regular_season_frame.with_columns(DayNum=pl.lit(1)),
+            game_cities_frame=self.game_cities_frame.with_columns(DayNum=pl.lit(1)),
+        )
+        self.assertEqual(one_date_result["hosting_status"].unique().to_list(), ["unknown"])
+
+    def test_verified_supplement_overrides_inference(self):
+        row = dict.fromkeys(SUPPLEMENT_SCHEMA)
+        row.update(
+            league="W",
+            season=2014,
+            slot="R2W1",
+            host_team_id=4,
+            hosting_status="host",
+            source_url="https://example.org/verified",
+            source_published_date="2014-03-01",
+        )
+        result = merge_assignments(self.derive(), pl.DataFrame([row], schema=SUPPLEMENT_SCHEMA))
+        self.assertEqual(result.filter(pl.col("slot") == "R2W1")["host_team_id"].item(), 4)
 
 
 class MergeTests(unittest.TestCase):
@@ -293,7 +433,48 @@ class LocalDataTests(unittest.TestCase):
         self.assertEqual(women.filter(pl.col("slot") == "R1Z6")["host_team_id"].item(), 3181)
         self.assertEqual(women.filter(pl.col("slot") == "R2Z3")["host_team_id"].item(), 3181)
         old = self.frame.filter((pl.col("season") == 2015) & (pl.col("league") == "W") & (pl.col("round") == 1))
-        self.assertEqual(old["hosting_status"].unique().to_list(), ["unknown"])
+        self.assertEqual(old["hosting_status"].unique().to_list(), ["host"])
+        self.assertEqual(old["host_team_id"].null_count(), 0)
+
+    def test_historical_womens_verified_exceptions_and_coverage(self):
+        women = self.frame.filter(
+            (pl.col("league") == "W") & pl.col("season").is_between(2010, 2025) & (pl.col("round") <= 2)
+        )
+        self.assertEqual(women.filter(pl.col("hosting_status") == "unknown").height, 9)
+        for year, slot, host in [
+            (2015, "R2W3", 3378),  # South Florida, seed 6, replacing Louisville.
+            (2016, "R2W4", 3280),  # Mississippi State, seed 5.
+            (2017, "R2Y2", 3243),  # Kansas State, seed 7.
+            (2010, "R2W1", 3330),  # Nonparticipating resident host Old Dominion.
+            (2012, "R2Y1", 3193),  # Fairfield's Bridgeport home venue, not UConn.
+            (2019, "R2Y4", 3150),  # Charlotte's court, not South Carolina's.
+            (2025, "R2Z1", 3425),  # Verified Galen host despite inconsistent city data.
+            (2025, "R2Z2", 3163),  # UConn uses more than one home city.
+        ]:
+            row = women.filter((pl.col("season") == year) & (pl.col("slot") == slot))
+            self.assertEqual(row["host_team_id"].item(), host)
+            self.assertEqual(row["hosting_status"].item(), "host")
+            self.assertIsNotNone(row["hosting_source_published_date"].item())
+        self.assertTrue(
+            women.filter(pl.col("hosting_source").str.starts_with("inferred:"))["hosting_source_published_date"]
+            .is_null()
+            .all()
+        )
+
+    def test_tournament_location_labels_do_not_change_hosting(self):
+        from march_madness.loader import DataLoader, Files
+
+        original_read = DataLoader.read
+
+        def changed_labels(loader, config):
+            frame = original_read(loader, config)
+            if loader.league == "W" and config == Files.ncaa_tourney_compact_results:
+                return frame.with_columns(WLoc=pl.lit("H"))
+            return frame
+
+        with patch.object(DataLoader, "read", changed_labels):
+            result = build_tournament_schedule(league="W")
+        self.assertTrue(result.equals(self.frame.filter(pl.col("league") == "W")))
 
     def test_deterministic_filtered_rebuild_and_data_rollover(self):
         import march_madness.tournament_schedule as module

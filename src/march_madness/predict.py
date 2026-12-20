@@ -5,7 +5,7 @@ import logging
 import polars as pl
 
 from march_madness.loader import DataLoader
-from march_madness.models.ppp import PointsPerPossessionTrainer
+from march_madness.models.ppp_model import PointsPerPossessionTrainer
 from march_madness.settings import OUTPUT_DIR
 
 logger = logging.getLogger(__name__)
