@@ -31,7 +31,10 @@ def run_predict(
 
         data_constructor = DataLoader(league=league)
         train_frame = data_constructor.load_game_box_scores()
-        test_frame = data_constructor.load_test_data()
+        test_frame = data_constructor.load_prediction_context(
+            data_constructor.load_test_data(),
+            historical_games_frame=train_frame,
+        )
 
         trainer = PointsPerPossessionTrainer(
             league=league,

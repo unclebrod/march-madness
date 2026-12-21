@@ -10,6 +10,11 @@ import numpy as np
 import pandas as pd
 import polars as pl
 
+from march_madness.game_context import (
+    apply_tournament_hosting,
+    derive_game_features,
+    derive_prediction_context,
+)
 from march_madness.settings import (
     DATA_DIR,
     FINAL_FOUR_REGION_SETTINGS,
@@ -87,28 +92,6 @@ def _fill_null_location(
         )
         .otherwise(pl.col(null_col))
     )
-
-
-def haversine(
-    lat1: str,
-    lon1: str,
-    lat2: str,
-    lon2: str,
-) -> pl.Expr:
-    """Vectorized Haversine distance (miles) as a Polars expression."""
-    lat1_rad = pl.col(lat1).radians()
-    lon1_rad = pl.col(lon1).radians()
-    lat2_rad = pl.col(lat2).radians()
-    lon2_rad = pl.col(lon2).radians()
-
-    dlat = lat2_rad - lat1_rad
-    dlon = lon2_rad - lon1_rad
-
-    a = (dlat / 2).sin().pow(2) + lat1_rad.cos() * lat2_rad.cos() * (dlon / 2).sin().pow(2)
-
-    c = 2 * pl.arctan2(a.sqrt(), (1 - a).sqrt())
-
-    return EARTH_RADIUS_MILES * c
 
 
 def derive_team_locations(frame: pl.DataFrame) -> pl.DataFrame:
@@ -535,6 +518,14 @@ class DataLoader:
             )
         )
         team_locations = derive_team_locations(frame)
+        # Home-location inference intentionally precedes tournament label corrections.
+        frame = apply_tournament_hosting(
+            frame,
+            league=self.league,
+            seeds_frame=self.read(Files.ncaa_tourney_seeds),
+            slots_frame=self.read(Files.ncaa_tourney_slots),
+            schedule_frame=self.read(Files.ncaa_tourney_schedule),
+        )
         team_rest = derive_rest_days(frame)
         frame = (
             frame.join(
@@ -598,62 +589,8 @@ class DataLoader:
                 lng=_fill_null_location(null_col="lng"),
                 elevation=_fill_null_location(null_col="elevation"),
             )
-            .with_columns(
-                team1_travel_distance=haversine(lat1="team1_lat", lon1="team1_lng", lat2="lat", lon2="lng"),
-                team2_travel_distance=haversine(lat1="team2_lat", lon1="team2_lng", lat2="lat", lon2="lng"),
-                team1_elevation_change=pl.col("elevation").sub(pl.col("team1_elevation")),
-                team2_elevation_change=pl.col("elevation").sub(pl.col("team2_elevation")),
-            )
-            .with_columns(
-                # Will use convention of team1 - team2 for consistency with spread
-                **{
-                    "travel_distance_diff": pl.col("team1_travel_distance").sub(pl.col("team2_travel_distance")),
-                    "elevation_change_diff": pl.col("team1_elevation_change").sub(pl.col("team2_elevation_change")),
-                    "b2b_diff": pl.col("team1_b2b").sub(pl.col("team2_b2b")),
-                    "2in3_diff": pl.col("team1_2in3").sub(pl.col("team2_2in3")),
-                    "3in4_diff": pl.col("team1_3in4").sub(pl.col("team2_3in4")),
-                    "4in5_diff": pl.col("team1_4in5").sub(pl.col("team2_4in5")),
-                    "b2b_total": pl.col("team1_b2b").add(pl.col("team2_b2b")),
-                    "2in3_total": pl.col("team1_2in3").add(pl.col("team2_2in3")),
-                    "3in4_total": pl.col("team1_3in4").add(pl.col("team2_3in4")),
-                    "4in5_total": pl.col("team1_4in5").add(pl.col("team2_4in5")),
-                },
-            )
-            .with_columns(
-                **{
-                    "b2b_diff_abs": pl.col("b2b_diff").abs(),
-                    "2in3_diff_abs": pl.col("2in3_diff").abs(),
-                    "3in4_diff_abs": pl.col("3in4_diff").abs(),
-                    "4in5_diff_abs": pl.col("4in5_diff").abs(),
-                }
-            )
-            .with_columns(
-                log_travel_distance_diff=pl.when(pl.col("travel_distance_diff").gt(0))
-                .then(pl.col("travel_distance_diff").log1p())
-                .otherwise(pl.col("travel_distance_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
-                log_elevation_change_diff=pl.when(pl.col("elevation_change_diff").gt(0))
-                .then(pl.col("elevation_change_diff").log1p())
-                .otherwise(pl.col("elevation_change_diff").mul(pl.lit(-1)).log1p().mul(pl.lit(-1))),
-                fatigue_effect_1=pl.col("b2b_diff"),
-                fatigue_score_diff=pl.sum_horizontal(
-                    [
-                        pl.col("b2b_diff"),
-                        pl.col("2in3_diff"),
-                        pl.col("3in4_diff"),
-                        pl.col("4in5_diff"),
-                    ]
-                ),
-            )
-            .with_columns(
-                fatigue_effect_2=pl.col("2in3_diff").add(pl.col("fatigue_effect_1")),
-            )
-            .with_columns(
-                fatigue_effect_3=pl.col("3in4_diff").add(pl.col("fatigue_effect_2")),
-            )
-            .with_columns(
-                fatigue_effect_4=pl.col("4in5_diff").add(pl.col("fatigue_effect_3")),
-            )
         )
+        frame = derive_game_features(frame)
         if self.league == "M":
             # TODO: These are men's only data, but check if this changes in the future
             coaches = self.read(Files.team_coaches)
@@ -726,103 +663,76 @@ class DataLoader:
         return build_team_game_box_scores(self.load_game_box_scores())
 
     def load_test_data(self, season: int | None = None) -> pl.DataFrame:
-        season = season or current_season()
-        teams = self.read(Files.teams)
-        test_df = (
+        """Load submission matchups and metadata, optionally selecting a season."""
+        teams_frame = self.read(Files.teams)
+        frame = (
             self.read(Files.sample_submissions_stage_2)
+            .with_columns(id_split=pl.col("ID").str.split("_"))
             .with_columns(
-                id_split=pl.col("ID").str.split("_"),
+                season=pl.col("id_split").list.get(0).cast(pl.Int64),
+                team1_id=pl.col("id_split").list.get(1).cast(pl.Int64),
+                team2_id=pl.col("id_split").list.get(2).cast(pl.Int64),
             )
-            .with_columns(
-                season=pl.col("id_split").list.get(0).cast(int),
-                team1_id=pl.col("id_split").list.get(1).cast(int),
-                team2_id=pl.col("id_split").list.get(2).cast(int),
-                minutes=pl.lit(40),
-                loc=pl.lit("N"),
-                is_neutral=pl.lit(1),
-                team1_home=pl.lit(0),
-                team2_home=pl.lit(0),
-                is_conf_tourney=pl.lit(0),
-                is_ncaa_tourney=pl.lit(1),
-                is_secondary_tourney=pl.lit(0),
-                team1_loc=pl.lit("N"),
-                team2_loc=pl.lit("N"),
-                team1_b2b=pl.lit(0),
-                team1_2in3=pl.lit(0),
-                team1_3in4=pl.lit(0),
-                team1_4in5=pl.lit(0),
-                team2_b2b=pl.lit(0),
-                team2_2in3=pl.lit(0),
-                team2_3in4=pl.lit(0),
-                team2_4in5=pl.lit(0),
-                days_into_season_norm=pl.lit(1),
-                days_into_season_norm_sq=pl.lit(1),
-                log_travel_distance_diff=pl.lit(0),
-                log_elevation_change_diff=pl.lit(0),
-            )
-            .filter(pl.col("team1_id").cast(str).str.starts_with("1" if self.league == "M" else "3"))
-            .join(
-                teams.rename({"TeamID": "team1_id", "TeamName": "team1_name"}),
-                how="left",
-                on=["team1_id"],
-            )
-            .join(
-                teams.rename({"TeamID": "team2_id", "TeamName": "team2_name"}),
-                how="left",
-                on=["team2_id"],
+            .filter(
+                pl.col("team1_id").cast(pl.String).str.starts_with("1" if self.league == "M" else "3"),
             )
             .drop("id_split")
         )
-
-        if self.league == "W":
-            # TODO: fill in null team IDs (result of last four play-in games)
-            # In the women's tourney, higher seeds have home court advantage in the first two rounds
-            tourney_seeds = self.read(Files.ncaa_tourney_seeds).filter(pl.col("Season").eq(season)).drop("Season")
-            homecourt_df = (
-                generate_ncaaw_homecourt()
-                .join(
-                    tourney_seeds.rename({"Seed": "StrongSeed", "TeamID": "team1_id"}),
-                    how="left",
-                    on="StrongSeed",
-                )
-                .join(
-                    tourney_seeds.rename({"Seed": "WeakSeed", "TeamID": "team2_id"}),
-                    how="left",
-                    on="WeakSeed",
-                )
-            )
-            hca_df = (
-                pl.concat(
-                    [
-                        homecourt_df,
-                        homecourt_df.with_columns(
-                            team2_id=pl.col("team1_id"),
-                            team1_id=pl.col("team2_id"),
-                            team2_home=pl.col("team1_home"),
-                        ).drop("team1_home"),
-                    ],
-                    how="diagonal_relaxed",
-                )
-                .with_columns(
-                    pl.col("team1_home").fill_null(0),
-                    pl.col("team2_home").fill_null(0),
-                )
-                .with_columns(
-                    is_neutral=pl.lit(0),
-                    team1_loc=pl.when(pl.col("team1_home").eq(1)).then(pl.lit("H")).otherwise(pl.lit("N")),
-                    team2_loc=pl.when(pl.col("team2_home").eq(1)).then(pl.lit("H")).otherwise(pl.lit("N")),
-                )
-                .with_columns(
-                    team1_loc=pl.when(pl.col("team2_loc").eq("H")).then(pl.lit("A")).otherwise(pl.col("team1_loc")),
-                    team2_loc=pl.when(pl.col("team1_loc").eq("H")).then(pl.lit("A")).otherwise(pl.col("team2_loc")),
-                )
-            )
-            test_df = test_df.update(
-                hca_df.drop(["Slot", "StrongSeed", "WeakSeed"]),
-                on=["team1_id", "team2_id"],
+        if season is not None:
+            frame = frame.filter(pl.col("season") == season)
+        for i in (1, 2):
+            frame = frame.join(
+                teams_frame.select(
+                    pl.col("TeamID").alias(f"team{i}_id"),
+                    pl.col("TeamName").alias(f"team{i}_name"),
+                ),
+                on=f"team{i}_id",
                 how="left",
+                validate="m:1",
+                maintain_order="left",
             )
-        return test_df
+        return frame
+
+    def load_prediction_context(
+        self,
+        matchups_frame: pl.DataFrame,
+        *,
+        historical_games_frame: pl.DataFrame,
+    ) -> pl.DataFrame:
+        """Construct prediction context using references read by this loader.
+
+        Parameters
+        ----------
+        matchups_frame : pl.DataFrame
+            Tournament prediction or historical validation matchups.
+        historical_games_frame : pl.DataFrame
+            Loaded game box scores used for home-location and rest references.
+
+        Returns
+        -------
+        pl.DataFrame
+            Matchups with pregame context suitable for PPP preprocessing.
+        """
+        # Reuse the home references inferred before historical hosting corrections.
+        locations_frame = pl.concat(
+            historical_games_frame.select(
+                "season",
+                pl.col(f"team{i}_id").alias("team_id"),
+                *[pl.col(f"team{i}_{name}").alias(name) for name in ("city", "state", "lat", "lng", "elevation")],
+            )
+            for i in (1, 2)
+        ).unique()
+        return derive_prediction_context(
+            matchups_frame,
+            league=self.league,
+            seeds_frame=self.read(Files.ncaa_tourney_seeds),
+            slots_frame=self.read(Files.ncaa_tourney_slots),
+            schedule_frame=self.read(Files.ncaa_tourney_schedule),
+            team_locations_frame=locations_frame,
+            cities_frame=self.read(Files.cities_geocoded),
+            seasons_frame=self.read(Files.seasons),
+            historical_games_frame=historical_games_frame,
+        )
 
     def create_bracket(self, season: int | None = None, *, save: bool = True) -> None:
         """Generate a bracket for the NCAA tournament."""

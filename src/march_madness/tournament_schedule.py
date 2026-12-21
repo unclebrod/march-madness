@@ -237,6 +237,46 @@ def resolve_tournament_matchups(
     return matchups_frame.with_columns(working_frame.select(*output_schema).get_columns())
 
 
+def attach_tournament_schedule(
+    matchups_frame: pl.DataFrame,
+    *,
+    league: League,
+    seeds_frame: pl.DataFrame,
+    slots_frame: pl.DataFrame,
+    schedule_frame: pl.DataFrame,
+) -> pl.DataFrame:
+    """Resolve meeting slots and attach one league's schedule, preserving rows.
+
+    Parameters
+    ----------
+    matchups_frame : pl.DataFrame
+        Matchups containing season, team1_id, and team2_id. Existing schedule
+        and resolution columns are replaced, making repeated calls safe.
+    league : League
+        League used to select schedule records.
+    seeds_frame, slots_frame, schedule_frame : pl.DataFrame
+        Kaggle bracket references and the generated tournament schedule.
+
+    Returns
+    -------
+    pl.DataFrame
+        Matchups with seed, slot, round, schedule bounds, site, and provenance.
+    """
+    schedule_frame = schedule_frame.cast(OUTPUT_SCHEMA).filter(pl.col("league") == league).drop("league")
+    schedule_frame = schedule_frame.rename({"slot": "tourney_slot", "round": "tourney_round"})
+    owned = set(schedule_frame.columns) - {"season", "tourney_slot", "tourney_round"}
+    owned.update({"team1_seed", "team2_seed", "tourney_slot", "tourney_round"})
+    matchups_frame = matchups_frame.drop(owned & set(matchups_frame.columns))
+    resolved_frame = resolve_tournament_matchups(matchups_frame, seeds_frame=seeds_frame, slots_frame=slots_frame)
+    return resolved_frame.join(
+        schedule_frame.drop("tourney_round"),
+        on=["season", "tourney_slot"],
+        how="left",
+        validate="m:1",
+        maintain_order="left",
+    )
+
+
 def derive_womens_tournament_hosting(
     schedule_frame: pl.DataFrame,
     *,

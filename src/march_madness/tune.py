@@ -47,6 +47,11 @@ def run_tune(
 
     data_loader = DataLoader(league=league)
     frame = data_loader.load_game_box_scores()
+    # Context is independent of trial parameters; build it once for all folds.
+    prediction_context_frame = data_loader.load_prediction_context(
+        frame.filter(pl.col("is_ncaa_tourney")),
+        historical_games_frame=frame,
+    )
 
     study = optuna.create_study(
         direction="minimize",
@@ -62,6 +67,7 @@ def run_tune(
             league=league,
             frame=frame,
             start_season=start_season,
+            prediction_context_frame=prediction_context_frame,
         ),
         n_trials=n_trials,
         n_jobs=1,
@@ -135,9 +141,15 @@ def objective(
     league: League,
     frame: pl.DataFrame,
     start_season: int = 2012,
+    prediction_context_frame: pl.DataFrame | None = None,
 ) -> float:
 
     params = get_ppp_optuna_params(trial)
+    if prediction_context_frame is None:
+        prediction_context_frame = DataLoader(league=league).load_prediction_context(
+            frame.filter(pl.col("is_ncaa_tourney")),
+            historical_games_frame=frame,
+        )
 
     team1_score_true: list[float] = []
     team2_score_true: list[float] = []
@@ -155,7 +167,8 @@ def objective(
             frame=train_test_split.train,
         )
         test_frame = train_test_split.test
-        pred_frame = trainer.predict(frame=test_frame)
+        fold_context_frame = prediction_context_frame.filter(pl.col("season") == train_test_split.season)
+        pred_frame = trainer.predict(frame=fold_context_frame)
 
         # Accumulate actual scores and predicted scores for evaluation
         team1_score_true.extend(test_frame["team1_score"].to_list())
@@ -167,14 +180,8 @@ def objective(
         # Also keep track of the RMSE for each season individually
         season_rmse = float(
             root_mean_squared_error(
-                y_true=(
-                    test_frame["team1_score"].to_list()
-                    + test_frame["team2_score"].to_list()
-                ),
-                y_pred=(
-                    pred_frame["team1_score_mean"].to_list()
-                    + pred_frame["team2_score_mean"].to_list()
-                ),
+                y_true=(test_frame["team1_score"].to_list() + test_frame["team2_score"].to_list()),
+                y_pred=(pred_frame["team1_score_mean"].to_list() + pred_frame["team2_score_mean"].to_list()),
             )
         )
         trial.set_user_attr(
