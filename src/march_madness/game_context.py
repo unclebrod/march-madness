@@ -4,7 +4,7 @@ from bisect import bisect_left
 
 import polars as pl
 
-from march_madness.tournament_schedule import attach_tournament_schedule
+from march_madness.tournament_bracket import attach_tournament_schedule
 from march_madness.types import League
 
 LOCATION_COLUMNS = (
@@ -351,8 +351,6 @@ def apply_tournament_hosting(
         and schedule metadata added. Observed dates, sites, minutes, and rest
         are retained. Non-NCAA location indicators are unchanged.
     """
-    from march_madness.tournament_schedule import attach_tournament_schedule
-
     row_name = "_context_row"
     while row_name in frame.columns:
         row_name += "_"

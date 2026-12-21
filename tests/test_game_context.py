@@ -12,7 +12,7 @@ from march_madness.game_context import (
     derive_game_features,
     derive_prediction_context,
 )
-from march_madness.tournament_schedule import OUTPUT_SCHEMA
+from march_madness.tournament_bracket import OUTPUT_SCHEMA
 
 
 class GameContextTests(unittest.TestCase):

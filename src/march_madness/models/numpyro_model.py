@@ -269,9 +269,20 @@ class NumpyroModel(ABC):
         optax.GradientTransformation
             Optimizer with a peak learning rate of 0.05.
         """
-        schedule = optax.linear_onecycle_schedule(
-            peak_value=0.05,
-            transition_steps=num_steps,
+        # schedule = optax.linear_onecycle_schedule(
+        #     peak_value=0.05,
+        #     transition_steps=num_steps,
+        # )
+        peak_learning_rate = 0.01
+        warmup_fraction = 0.05
+        final_learning_rate_fraction = 0.01
+        warmup_steps = max(1, round(num_steps * warmup_fraction))
+        schedule = optax.warmup_cosine_decay_schedule(
+            init_value=peak_learning_rate / 10.0,
+            peak_value=peak_learning_rate,
+            warmup_steps=warmup_steps,
+            decay_steps=num_steps,
+            end_value=peak_learning_rate * final_learning_rate_fraction,
         )
         return optax.adam(schedule)
 
