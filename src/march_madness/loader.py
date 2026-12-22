@@ -615,28 +615,30 @@ class DataLoader:
                 *[pl.col(x).forward_fill().over(["season", "team_id"]) for x in ranking_cols]
             )
 
+            # Inner interval joins use the equality keys efficiently
+            # Attach matches separately to preserve games without a known coach.
+            for team in ("team1", "team2"):
+                coach_matches_frame = (
+                    frame.select("ID", "season", "day_num", f"{team}_id")
+                    .join_where(
+                        coaches,
+                        pl.col("season").eq(pl.col("Season")),
+                        pl.col(f"{team}_id").eq(pl.col("TeamID")),
+                        pl.col("day_num").ge(pl.col("FirstDayNum")),
+                        pl.col("day_num").le(pl.col("LastDayNum")),
+                    )
+                    .select("ID", pl.col("CoachName").alias(f"{team}_coach"))
+                )
+                frame = frame.join(
+                    coach_matches_frame,
+                    on="ID",
+                    how="left",
+                    validate="1:1",
+                    maintain_order="left",
+                )
+
             frame = (
-                frame.join_where(
-                    coaches,
-                    pl.col("season").eq(pl.col("Season")),
-                    pl.col("team1_id").eq(pl.col("TeamID")),
-                    pl.col("day_num").ge(pl.col("FirstDayNum")),
-                    pl.col("day_num").le(pl.col("LastDayNum")),
-                    how="left",
-                )
-                .drop(["Season", "TeamID", "FirstDayNum", "LastDayNum"])
-                .rename({"CoachName": "team1_coach"})
-                .join_where(
-                    coaches,
-                    pl.col("season").eq(pl.col("Season")),
-                    pl.col("team2_id").eq(pl.col("TeamID")),
-                    pl.col("day_num").ge(pl.col("FirstDayNum")),
-                    pl.col("day_num").le(pl.col("LastDayNum")),
-                    how="left",
-                )
-                .drop(["Season", "TeamID", "FirstDayNum", "LastDayNum"])
-                .rename({"CoachName": "team2_coach"})
-                .sort(["season", "team1_id", "day_num"])
+                frame.sort(["season", "team1_id", "day_num"])
                 .join_asof(
                     massey_ordinals.rename({x: f"team1_{x}" for x in ranking_cols} | {"team_id": "team1_id"}),
                     by=["season", "team1_id"],
