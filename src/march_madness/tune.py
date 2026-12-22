@@ -119,7 +119,13 @@ def generate_train_test_data(
     for season in range(start_season, max_season + 1):
         logger.info(f"Tuning for season {season}.")
         train_frame = frame.filter(
-            pl.col("season").lt(season).or_(pl.col("season").eq(season).and_(pl.col("is_ncaa_tourney").eq(0))),
+            pl.col("season")
+            .lt(season)
+            .or_(
+                pl.col("season")
+                .eq(season)
+                .and_(pl.col("is_ncaa_tourney").eq(0).and_(pl.col("is_secondary_tourney").eq(0)))
+            ),
         )
         test_frame = frame.filter(
             pl.col("season").eq(season),
