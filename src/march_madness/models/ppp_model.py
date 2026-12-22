@@ -43,9 +43,6 @@ PPP_NUMERIC_UNSCALED_COLUMNS = [
     "4in5_diff_abs",
 ]
 PPP_NUMERIC_SCALED_COLUMNS = [
-    # Opting for day_num and day_num_sq instead because they are simpler and avoid potential issues with normalization
-    # "days_into_season_norm",
-    # "days_into_season_norm_sq",
     "day_num",
     "day_num_sq",
     "log_travel_distance_diff",
@@ -60,9 +57,6 @@ PPP_SHARED_CONTEXT_COLUMNS = [
     "is_conf_tourney",
     "day_num",
     "day_num_sq",
-    # Opting for day_num and day_num_sq instead because they are simpler and avoid potential issues with normalization
-    # "days_into_season_norm",
-    # "days_into_season_norm_sq",
     "b2b_total",
     "2in3_total",
     "3in4_total",
@@ -106,9 +100,9 @@ def filter_ppp_frame(frame: pl.DataFrame) -> pl.DataFrame:
     ]
     filtered_frame = frame.filter(*(pl.col(col).is_not_null() for col in filter_columns if col in frame.columns))
     removed_rows = len(frame) - len(filtered_frame)
-    removed_percentage = removed_rows / len(frame) if len(frame) > 0 else 0
+    removed_percentage = removed_rows / len(frame) * 100 if len(frame) > 0 else 0
     logger.info(
-        "Removed %s rows with missing values (%.2f%).",
+        "Removed %s rows with missing values (%.2f%%).",
         removed_rows,
         removed_percentage,
     )
@@ -580,7 +574,9 @@ class PointsPerPossessionTrainer(Trainer):
             minutes=feature_frame["minutes"].to_jax(),
             team1_home=feature_frame["team1_home"].to_jax(),
             team2_home=feature_frame["team2_home"].to_jax(),
-            avg_poss=observation_frame["avg_poss"].to_jax() if observation_frame is not None else None,
+            avg_poss=jnp.rint(observation_frame["avg_poss"].to_jax()).astype(jnp.int32)
+            if observation_frame is not None
+            else None,
             team1_score=observation_frame["team1_score"].to_jax() if observation_frame is not None else None,
             team2_score=observation_frame["team2_score"].to_jax() if observation_frame is not None else None,
             age_days=observation_frame["age_days"].to_jax() if observation_frame is not None else None,
